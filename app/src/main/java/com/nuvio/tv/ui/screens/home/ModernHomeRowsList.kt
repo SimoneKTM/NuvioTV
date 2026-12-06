@@ -27,6 +27,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
@@ -34,6 +35,10 @@ import androidx.compose.foundation.focusGroup
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -291,6 +296,39 @@ internal fun ModernHomeRowsList(
                 .height(rowsViewportHeight)
                 .padding(bottom = catalogBottomPadding)
                 .clipToBounds()
+                .drawWithCache {
+                    val edgeFadeHeight = 44.dp.toPx().coerceAtMost(size.height / 2f)
+                    val topEdgeFade = Brush.verticalGradient(
+                        colors = listOf(Color.Black.copy(alpha = 0.86f), Color.Transparent),
+                        startY = 0f,
+                        endY = edgeFadeHeight
+                    )
+                    val bottomEdgeFade = Brush.verticalGradient(
+                        colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.86f)),
+                        startY = size.height - edgeFadeHeight,
+                        endY = size.height
+                    )
+                    onDrawWithContent {
+                        drawContent()
+                        // Durante il DPAD tenuto premuto la lista scorre in
+                        // continuo: i poster che attraversano i bordi della
+                        // viewport non devono sembrare troncati da una riga
+                        // netta. Due scrim leggeri sfumano solo i bordi mentre
+                        // si muove; a scroll fermo le card restano nitide.
+                        if (isFastScrolling.value) {
+                            drawRect(
+                                brush = topEdgeFade,
+                                topLeft = Offset.Zero,
+                                size = Size(size.width, edgeFadeHeight)
+                            )
+                            drawRect(
+                                brush = bottomEdgeFade,
+                                topLeft = Offset(0f, size.height - edgeFadeHeight),
+                                size = Size(size.width, edgeFadeHeight)
+                            )
+                        }
+                    }
+                }
                 .graphicsLayer { alpha = trailerContentAlpha() }
                 .focusRequester(contentFocusRequester)
                 .focusRestorer { focusRestorerRequester() }
@@ -401,7 +439,7 @@ internal fun ModernHomeRowsList(
                             } == true
                         val upwardTopRow: LazyListItemInfo? = if (sign < 0) {
                             visibleItems.firstOrNull()?.takeIf {
-                                it.offset > -it.size / 2
+                                it.offset >= 0
                             }
                         } else null
                         val targetRowIndex = when {
@@ -415,8 +453,13 @@ internal fun ModernHomeRowsList(
                         val targetRow = carouselRows.list.getOrNull(targetRowIndex)
                         if (targetRow == null) null
                         else {
-                            val savedIdx = (focusedItemByRowMap[targetRow.key] ?: 0)
+                            // During a held vertical scroll, keep the same
+                            // horizontal column as the row where the gesture
+                            // began. Restoring this row's old index could make
+                            // the focus jump left as soon as the scroll lands.
+                            val savedIdx = activeItemIndex.value
                                 .coerceIn(0, (targetRow.items.list.size - 1).coerceAtLeast(0))
+                            focusedItemByRowMap[targetRow.key] = savedIdx
                             latestOnActiveRowKeyChange.value(targetRow.key)
                             latestOnActiveItemIndexChange.value(savedIdx)
 

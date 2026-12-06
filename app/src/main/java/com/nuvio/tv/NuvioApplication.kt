@@ -117,6 +117,7 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
             com.nuvio.tv.core.logo.LogoOverrideStore.init(this)
             com.nuvio.tv.core.logo.PosterOverrideStore.init(this)
             com.nuvio.tv.core.logo.HeroBackdropOverrideStore.init(this)
+            com.nuvio.tv.core.logo.DescriptionOverrideStore.init(this)
             preloadOverrideImages()
         }
 

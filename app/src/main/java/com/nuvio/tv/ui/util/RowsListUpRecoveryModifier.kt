@@ -39,7 +39,10 @@ import kotlinx.coroutines.launch
  * prima del secondo tentativo. Con la riga attiva in cima alla lista l'uscita in
  * barra è corretta e non viene corretta.
  */
-fun Modifier.rowsListUpRecovery(state: LazyListState): Modifier = composed {
+fun Modifier.rowsListUpRecovery(
+    state: LazyListState,
+    animateRecoveryScroll: Boolean = true
+): Modifier = composed {
     val focusManager = LocalFocusManager.current
     val scope = rememberCoroutineScope()
     val contentFocusRequester = LocalContentFocusRequester.current
@@ -81,7 +84,11 @@ fun Modifier.rowsListUpRecovery(state: LazyListState): Modifier = composed {
                             // quindi salendo un salto secco faceva sembrare
                             // il movimento dei poster diverso. Animando anche
                             // qui il gesto è speculare.
-                            state.animateScrollToItem(target)
+                            if (animateRecoveryScroll) {
+                                state.animateScrollToItem(target)
+                            } else {
+                                state.scrollToItem(target)
+                            }
                             repeat(3) { withFrameNanos { } }
                             focusManager.moveFocus(FocusDirection.Up)
                             repeat(3) { withFrameNanos { } }

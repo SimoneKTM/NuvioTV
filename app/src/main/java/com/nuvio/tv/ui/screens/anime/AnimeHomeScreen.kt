@@ -106,6 +106,7 @@ import com.nuvio.tv.ui.screens.home.MODERN_HERO_TEXT_WIDTH_FRACTION
 import com.nuvio.tv.ui.screens.home.MODERN_ROW_HEADER_FOCUS_INSET
 import com.nuvio.tv.ui.screens.home.ModernHeroScene
 import com.nuvio.tv.ui.screens.home.ModernHeroSceneState
+import com.nuvio.tv.ui.screens.home.modernHeroBackdropHeight
 import com.nuvio.tv.ui.screens.home.extractYearText
 import com.nuvio.tv.ui.screens.home.firstNonBlank
 import com.nuvio.tv.ui.screens.home.formatHeroRuntime
@@ -322,8 +323,11 @@ private fun AnimeModernContent(
         runCatching { rowTitleLineHeight.toDp() }
             .getOrDefault(NuvioTheme.spacing.xl)
     }
-    val heroBackdropHeight =
-        (screenHeight - rowsViewportHeight + rowTitleHeight + 14.dp).coerceAtMost(screenHeight)
+    val heroBackdropHeight = modernHeroBackdropHeight(
+        screenHeight = screenHeight,
+        rowsViewportHeight = rowsViewportHeight,
+        rowTitleHeight = rowTitleHeight
+    )
 
     // Same card metrics as the modern home tab so the rows render identically.
     val portraitBaseWidth = uiState.posterCardWidthDp.dp

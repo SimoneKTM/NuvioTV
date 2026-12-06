@@ -4,6 +4,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.nuvio.tv.domain.model.CatalogRow
 import com.nuvio.tv.domain.model.Collection
@@ -28,7 +29,7 @@ internal val YEAR_REGEX = Regex("""\b(19|20)\d{2}\b""")
 // protagonista), restando sopra la zona scura della sfumatura. Prima a 0.52
 // arrivava a ridosso dell'immagine.
 internal const val MODERN_HERO_TEXT_WIDTH_FRACTION = 0.45f
-internal const val MODERN_HERO_MEDIA_WIDTH_FRACTION = 0.72f
+internal const val MODERN_HERO_MEDIA_WIDTH_FRACTION = 0.80f
 internal const val MODERN_TRAILER_OVERSCAN_ZOOM = 1.35f
 internal const val MODERN_HERO_FOCUS_DEBOUNCE_MS = 450L
 // In Fluid Mode the trailer request waits a little longer: skimming titles
@@ -37,11 +38,23 @@ internal const val FLUID_TRAILER_REQUEST_DEBOUNCE_MS = 600L
 // Attesa minima prima di aprire la hero quando il trailer è il target del
 // focus: serve solo a non far scattare l'apertura durante lo scroll rapido.
 internal const val MIN_TRAILER_EXPANSION_DELAY_MS = 150L
-internal val MODERN_ROW_HEADER_FOCUS_INSET = 40.dp
+internal val MODERN_ROW_HEADER_FOCUS_INSET = 64.dp
 // Alza logo/meta/sinossi dell'hero sotto la barra alta senza toccare righe,
 // card o backdrop: il blocco è ancorato in basso, quindi questo extra sul
 // padding inferiore lo sposta verso l'alto della stessa misura.
 internal val MODERN_HERO_TEXT_LIFT = 48.dp
+// L'hero scende leggermente dietro l'inizio della prima riga, poi lascia
+// spazio al nero dell'app: l'estensione è limitata per non coprire i numeri
+// grandi della classifica.
+internal val MODERN_HERO_BACKDROP_EXTRA_HEIGHT = 72.dp
+internal fun modernHeroBackdropHeight(
+    screenHeight: Dp,
+    rowsViewportHeight: Dp,
+    rowTitleHeight: Dp
+): Dp = (
+    screenHeight - rowsViewportHeight + rowTitleHeight + 38.dp +
+        MODERN_HERO_BACKDROP_EXTRA_HEIGHT
+    ).coerceAtMost(screenHeight)
 // Riserva di spazio per la sinossi della hero: sottratta dal padding
 // inferiore del blocco testo (ancorato in basso su Anime) regala alla
 // descrizione fino a ~4 righe in più quando righe extra (premi "vinti 3

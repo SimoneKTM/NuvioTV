@@ -1879,9 +1879,14 @@ private fun ModernSidebarScaffold(
     // sceglieva la barra laterale invece della riga sopra/sotto. Con questa
     // esclusione il rail resta raggiungibile solo con SINISTRA (focusPrimeRail
     // la azzera al volo) o con BACK, come sulla Home.
+    // Estesa anche alle root del rail (Ricerca, Libreria, Live TV,
+    // Impostazioni): da lì SINISTRA fallisce lo search geometrico e
+    // focusPrimeRail() aggancia l'ICONA GIUSTA della sezione corrente
+    // (lente su Ricerca, TV su Live TV, ingranaggio su Impostazioni)
+    // invece della casetta di Home più vicina in Y.
     LaunchedEffect(currentRoute, primeRailHasFocus, isSidebarExpanded) {
         PrimeRailFocusGuard.railFocusSearchExcluded.value =
-            if (currentRoute in sectionRoutes) {
+            if (currentRoute in sectionRoutes || currentRoute in primeRailRoutes) {
                 !primeRailHasFocus && !isSidebarExpanded
             } else {
                 false

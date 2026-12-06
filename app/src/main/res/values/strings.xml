@@ -200,6 +200,11 @@
     <string name="poster_action_remove_custom_poster">Remove custom poster</string>
     <string name="poster_action_set_custom_backdrop">Set custom hero backdrop</string>
     <string name="poster_action_remove_custom_backdrop">Remove custom hero backdrop</string>
+    <string name="poster_action_set_custom_description">Set custom description</string>
+    <string name="poster_action_remove_custom_description">Remove custom description</string>
+    <string name="custom_description_editor_title">Custom description</string>
+    <string name="custom_description_editor_subtitle">Write the description shown beside this title’s hero image.</string>
+    <string name="custom_description_editor_hint">Enter a description…</string>
     <string name="custom_poster_editor_title">Custom poster</string>
     <string name="custom_poster_editor_subtitle">Paste the image link of the poster</string>
     <string name="custom_backdrop_editor_title">Custom hero backdrop</string>

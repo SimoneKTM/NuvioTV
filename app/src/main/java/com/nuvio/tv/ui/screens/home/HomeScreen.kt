@@ -455,6 +455,7 @@ fun HomeScreen(
         var editorRemoveLabel by remember(item.id) { mutableStateOf<String?>(null) }
         var editorInitial by remember(item.id) { mutableStateOf("") }
         var editorHasExisting by remember(item.id) { mutableStateOf(false) }
+        var descriptionEditorActive by remember(item.id) { mutableStateOf(false) }
 
         fun openPosterEditor(
             store: com.nuvio.tv.core.logo.UrlOverrideStore,
@@ -527,7 +528,8 @@ fun HomeScreen(
                     backdropEditorSubtitle,
                     backdropEditorRemove
                 )
-            }
+            },
+            onSetCustomDescription = { descriptionEditorActive = true }
         )
 
         if (editorActive) {
@@ -547,6 +549,23 @@ fun HomeScreen(
                     editorActive = false
                 },
                 onDismiss = { editorActive = false }
+            )
+        }
+
+        if (descriptionEditorActive) {
+            val existingDescription = com.nuvio.tv.core.logo.DescriptionOverrideStore.current(item.id)
+            com.nuvio.tv.ui.components.posteroptions.CustomDescriptionEditorDialog(
+                initialText = existingDescription.orEmpty(),
+                hasExisting = existingDescription != null,
+                onSave = { text ->
+                    com.nuvio.tv.core.logo.DescriptionOverrideStore.set(item.id, text)
+                    descriptionEditorActive = false
+                },
+                onRemove = {
+                    com.nuvio.tv.core.logo.DescriptionOverrideStore.set(item.id, null)
+                    descriptionEditorActive = false
+                },
+                onDismiss = { descriptionEditorActive = false }
             )
         }
     }
@@ -601,7 +620,8 @@ private fun HomePosterOptionsDialog(
     onToggleWatched: () -> Unit,
     onSetCustomLogo: () -> Unit = {},
     onSetCustomPoster: () -> Unit = {},
-    onSetCustomBackdrop: () -> Unit = {}
+    onSetCustomBackdrop: () -> Unit = {},
+    onSetCustomDescription: () -> Unit = {}
 ) {
     val primaryFocusRequester = remember { FocusRequester() }
 
@@ -612,7 +632,9 @@ private fun HomePosterOptionsDialog(
     NuvioDialog(
         onDismiss = onDismiss,
         title = title,
-        subtitle = stringResource(R.string.home_poster_dialog_subtitle)
+        subtitle = stringResource(R.string.home_poster_dialog_subtitle),
+        contentPadding = NuvioTheme.spacing.lg,
+        contentSpacing = NuvioTheme.spacing.sm
     ) {
         Button(
             onClick = onDetails,
@@ -704,6 +726,16 @@ private fun HomePosterOptionsDialog(
             )
         ) {
             Text(stringResource(R.string.poster_action_set_custom_backdrop))
+        }
+        Button(
+            onClick = onSetCustomDescription,
+            modifier = Modifier.fillMaxWidth(),
+            colors = ButtonDefaults.colors(
+                containerColor = NuvioTheme.colors.BackgroundCard,
+                contentColor = NuvioTheme.colors.TextPrimary
+            )
+        ) {
+            Text(stringResource(R.string.poster_action_set_custom_description))
         }
     }
 }

@@ -134,6 +134,7 @@ import com.nuvio.tv.domain.model.PLACEHOLDER_IMAGE_URL
 import com.nuvio.tv.domain.model.isPlaceholder
 import com.nuvio.tv.ui.components.CardGlowElevation
 import com.nuvio.tv.ui.components.ContinueWatchingCard
+import com.nuvio.tv.ui.components.PosterCardDefaults
 import com.nuvio.tv.ui.components.continueWatchingArtworkWidth
 import com.nuvio.tv.ui.components.continueWatchingImageCacheKey
 import com.nuvio.tv.ui.components.continueWatchingImageModel
@@ -1008,10 +1009,16 @@ internal fun ModernRowSection(
         val horizontalBringIntoViewSpec = remember(
             density, defaultBringIntoViewSpec, isRtl, isTop10Row
         ) {
-            // La LazyRow ora vive dentro un contenitore che parte a
-            // HOME_ROW_START_PADDING: il suo bordo iniziale coincide con il
-            // titolo della riga, quindi il target per l'edge leading è 0.
-            val parentStartOffsetPx = 0f
+            // Il viewport della LazyRow inizia a 68dp (HOME_ROW_START_PADDING
+            // meno CardGlowElevation), ma i contenuti — e quindi il titolo
+            // della riga — iniziano a 96dp: la card deve fermarsi sul bordo
+            // dei contenuti, non sul bordo del viewport. Senza questo offset
+            // lo scroll veloce, dove il bring-into-view viene eseguito DOPO
+            // lo scrollToItem della LaunchedEffect, trascinava la riga di
+            // 28dp verso sinistra e la card atterrava a 68dp invece di 96dp.
+            // Con l'offset il target coincide con quello di scrollToItem:
+            // l'ordine dei due scorrimenti non conta più.
+            val parentStartOffsetPx = with(density) { CardGlowElevation.toPx() }
             @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
             object : BringIntoViewSpec {
                 override val scrollAnimationSpec: AnimationSpec<Float> =
@@ -1031,15 +1038,21 @@ internal fun ModernRowSection(
                         0f
                     }
                     if (isRtl) {
-                        // La card focalizzata si appoggia al bordo destro del
-                        // viewport: nessuna card precedente resta tagliata.
+                        // La card focalizzata si appoggia al bordo destro dei
+                        // contenuti (101px dal bordo del viewport, come il
+                        // contentPadding): nessuna card precedente resta
+                        // tagliata.
                         val initialTarget = containerSize - parentStartOffsetPx.toFloat()
                         return (offset + size) - initialTarget
                     } else {
-                        // La card focalizzata si appoggia al bordo sinistro del
-                        // viewport (dopo l'eventuale gutter del Top 10). Così la
-                        // riga mostra sempre card intere e non lascia mai la
-                        // card precedente tagliata a metà sul bordo.
+                        // La card focalizzata si appoggia al bordo iniziale
+                        // dei contenuti (HOME_ROW_START_PADDING = 96dp: lo
+                        // stesso punto in cui ferma scrollToItem, dopo
+                        // l'eventuale gutter del Top 10). Così la riga mostra
+                        // sempre card intere, non lascia mai la card
+                        // precedente tagliata a metà sul bordo e l'atterraggio
+                        // dopo uno scroll veloce coincide con la navigazione
+                        // normale.
                         val initialTarget = parentStartOffsetPx.toFloat() + top10GutterPx
                         return offset - initialTarget
                     }
@@ -1559,7 +1572,7 @@ private fun ModernCarouselCard(
     val backgroundPainter = remember(backgroundCardColor) { ColorPainter(backgroundCardColor) }
     val focusedBorder = remember(cardShape, focusRingColor) {
         Border(
-            border = BorderStroke(NuvioTheme.spacing.xxs, focusRingColor),
+            border = BorderStroke(PosterCardDefaults.Style.focusedBorderWidth, focusRingColor),
             shape = cardShape
         )
     }
@@ -1667,7 +1680,7 @@ private fun ModernCarouselCard(
             // e una card scaled 1.06 al bordo iniziale finirebbe mutilata
             // (immagine tagliata, focus ring più stretto). Stessa scala delle
             // altre card (token = 1.0), così il focus resta sempre intero.
-            scale = CardDefaults.scale(focusedScale = 1f),
+            scale = CardDefaults.scale(focusedScale = PosterCardDefaults.Style.focusedScale),
             glow = effectiveCardGlow
         ) {
             Box(

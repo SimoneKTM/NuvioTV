@@ -41,6 +41,7 @@ import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
@@ -66,6 +67,7 @@ import com.nuvio.tv.ui.util.recompositionHighlighter
 import coil3.request.transitionFactory
 import com.nuvio.tv.R
 import com.nuvio.tv.core.logo.LogoOverrideStore
+import com.nuvio.tv.core.logo.DescriptionOverrideStore
 import com.nuvio.tv.domain.model.MetaPreview
 import kotlinx.coroutines.delay
 import com.nuvio.tv.ui.components.ImdbRatingSourceLabel
@@ -251,6 +253,35 @@ internal fun ModernHeroMediaLayer(
                 alignment = Alignment.TopEnd
             )
         }
+        // Richiama il backdrop già decodificato e sfocato solo in una fascia
+        // bassa: la sfumatura del layer lascia intravedere la foto fuori
+        // fuoco sotto quella nitida, prima che il gradiente la porti al nero.
+        // È un render target stretto (64dp), non un blur live a schermo intero.
+        if (fillModel != null && !shouldPlay) {
+            AsyncImage(
+                model = fillModel,
+                contentDescription = null,
+                contentScale = ContentScale.FillBounds,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(64.dp)
+                    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                    .drawWithCache {
+                        val blurReveal = Brush.verticalGradient(
+                            colorStops = arrayOf(
+                                0.0f to Color.Transparent,
+                                0.36f to Color.White.copy(alpha = 0.42f),
+                                1.0f to Color.White.copy(alpha = 0.82f)
+                            )
+                        )
+                        onDrawWithContent {
+                            drawContent()
+                            drawRect(brush = blurReveal, blendMode = BlendMode.DstIn)
+                        }
+                    }
+            )
+        }
         if (shouldPlay) {
             val trailerUrlVal = heroTrailerUrl()
             val playbackKeyVal = heroTrailerPlaybackKey()
@@ -323,14 +354,11 @@ internal fun ModernHeroGradientLayer(
                     )
                 }
 
-                // Estendi la dissolvenza verso l'alto: il vecchio tratto
-                // finale, concentrato nell'ultimo 18% della scena, appariva
-                // come una fascia nera netta sopra le card.
-                // Non-fullscreen: la dissolvenza parte più in basso e resta
-                // più trasparente, così la foto arriva a coprire fino alle
-                // card invece di spegnersi in una fascia nera ("l'immagine
-                // hero viene tagliata, non mi piace lo spazio nero sotto").
-                val bottomStripStartY = size.height * if (fullScreen) 0.58f else 0.74f
+                // Non-fullscreen: sfuma gradualmente verso il nero nell'ultima
+                // parte della Hero. Lascia ancora trasparire un filo del
+                // backdrop sul bordo, così il passaggio alle righe non sembra
+                // un taglio netto.
+                val bottomStripStartY = size.height * if (fullScreen) 0.58f else 0.66f
                 val verticalGradient = Brush.verticalGradient(
                     colorStops = if (fullScreen) {
                         arrayOf(
@@ -342,9 +370,10 @@ internal fun ModernHeroGradientLayer(
                     } else {
                         arrayOf(
                             0.0f to Color.Transparent,
-                            0.45f to bgColor.copy(alpha = 0.14f),
-                            0.82f to bgColor.copy(alpha = 0.38f),
-                            1.0f to bgColor.copy(alpha = 0.72f)
+                            0.34f to bgColor.copy(alpha = 0.08f),
+                            0.68f to bgColor.copy(alpha = 0.38f),
+                            0.90f to bgColor.copy(alpha = 0.76f),
+                            1.0f to bgColor.copy(alpha = 0.92f)
                         )
                     },
                     startY = bottomStripStartY,
@@ -464,6 +493,10 @@ private fun HeroTitleContent(
             preview.logo?.takeIf { it.isNotBlank() }
                 ?: preview.frozenLogoUrl?.takeIf { it.isNotBlank() }
         )
+    }
+    val descriptionOverrides by DescriptionOverrideStore.overrides.collectAsState()
+    val effectiveDescription = remember(descriptionOverrides, itemId, preview.description) {
+        DescriptionOverrideStore.resolve(itemId, preview.description)
     }
 
     val logoModel = remember(context, effectiveLogoUrl, logoMaxWidthPx, logoHeightPx) {
@@ -799,7 +832,7 @@ private fun HeroTitleContent(
             }
         }
 
-        preview.description?.takeIf { it.isNotBlank() }?.let { description ->
+        effectiveDescription?.takeIf { it.isNotBlank() }?.let { description ->
             // Lo spazio che resta è misurato qui: le righe che entrano davvero
             // si arrotondano per difetto, così la sinossi non viene mai
             // tagliata a metà riga (richiesta "la descrizione viene tagliata").

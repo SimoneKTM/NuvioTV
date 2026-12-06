@@ -204,7 +204,7 @@ class SearchResultsRankingTest {
     }
 
     @Test
-    fun `popularity sort orders by votes then rating and keeps relevance for ties`() {
+    fun `popularity sort orders by match quality then votes and keeps relevance for ties`() {
         val mostVoted = preview(id = "most-voted", name = "Dexter Discussion", rating = 6f, votes = 900)
         val lessVoted = preview(id = "less-voted", name = "Dexter", rating = 9f, votes = 100)
         val unratedButVoted = preview(id = "voted-only", name = "Dexter Spinoff", rating = null, votes = 50)
@@ -214,14 +214,29 @@ class SearchResultsRankingTest {
             "dexter",
             listOf(tieA, tieB, unratedButVoted, lessVoted, mostVoted)
         )
-        val ordered = orderSearchResults(SearchSortMode.POPULARITY, ranked).map { it.id }
-        // Votes beat rating, rated beats unrated...
-        assertEquals(listOf("most-voted", "less-voted", "voted-only"), ordered.take(3))
-        // ...and equally popular items keep the relevance order the ranking
-        // already computed (stable sort).
+        val ordered = orderSearchResults(SearchSortMode.POPULARITY, ranked, "dexter").map { it.id }
+        // La qualità del match batte la fama (titolo esatto anche con meno voti),
+        // poi dentro il gruppo vincono i voti...
+        assertEquals(listOf("less-voted", "most-voted", "voted-only"), ordered.take(3))
+        // ...e gli item con la stessa popolarità mantengono l'ordine di
+        // rilevanza calcolato da rankSearchResults (sort stabile).
         assertEquals(
             ranked.map { it.id }.filter { it == "tie-a" || it == "tie-b" },
             ordered.drop(3)
+        )
+    }
+
+    @Test
+    fun `popularity sort puts the intended series alias above older titles with the word`() {
+        // L'utente che digita "berlino" vuole la serie "Berlin" (2023): i titoli
+        // vecchi che contengono la parola italiana restano sotto, anche con più voti.
+        val alias = preview(id = "alias", name = "Berlin", year = 2023, rating = 7.5f, votes = 500)
+        val oldHit = preview(id = "old", name = "Duello a Berlino", year = 1943, rating = 6.5f, votes = 20000)
+        val otherOld = preview(id = "other", name = "Inferno su Berlino", year = 1960, rating = 6f, votes = 15000)
+        val ranked = rankSearchResults("berlino", listOf(oldHit, otherOld, alias))
+        assertEquals(
+            listOf("alias", "old", "other"),
+            orderSearchResults(SearchSortMode.POPULARITY, ranked, "berlino").map { it.id }
         )
     }
 
@@ -253,6 +268,37 @@ class SearchResultsRankingTest {
         assertEquals(
             listOf("jewels", "famous"),
             orderSearchResults(SearchSortMode.POPULARITY, ranked, "gioielli").map { it.id }
+        )
+    }
+
+    @Test
+    fun `popularity sort follows the Berlin intent ladder for the berlino query`() {
+        // L'utente che digita "berlino" vuole (1) i gioielli 2023, (2) la Dama
+        // con l'ermellino 2026, (3) il franchise Casa de Papel / Da Tokyo a
+        // Berlino, (4) ogni altro titolo ambientato a Berlino — anche con più voti.
+        val jewels = preview(id = "jewels", name = "Berlino e i gioielli di Parigi", year = 2023, votes = 400)
+        val dama = preview(id = "dama", name = "Berlino e la Dama con l'ermellino", year = 2026, votes = 120)
+        val tokyo = preview(id = "tokyo", name = "La casa di carta: Da Tokyo a Berlino", year = 2021, votes = 9000)
+        val oldHit = preview(id = "old", name = "Duello a Berlino", year = 1943, votes = 20000)
+        val dogs = preview(id = "dogs", name = "Dogs of Berlin", year = 2018, votes = 15000)
+        val ranked = rankSearchResults("berlino", listOf(dogs, oldHit, tokyo, dama, jewels))
+        assertEquals(
+            listOf("jewels", "dama", "tokyo", "old", "dogs"),
+            orderSearchResults(SearchSortMode.POPULARITY, ranked, "berlino").map { it.id }
+        )
+    }
+
+    @Test
+    fun `popularity sort separates a title prefix from a word prefix`() {
+        // "Berlino: codice rosso" inizia con la parola cercata: con i bucket
+        // separati batte "Duello a Berlino" (solo prefisso di parola) anche
+        // con molti meno voti — prima i due finivano nello stesso gruppo.
+        val titlePrefix = preview(id = "code", name = "Berlino: codice rosso", year = 2025, votes = 3000)
+        val wordPrefix = preview(id = "duello", name = "Duello a Berlino", year = 1943, votes = 20000)
+        val ranked = rankSearchResults("berlino", listOf(wordPrefix, titlePrefix))
+        assertEquals(
+            listOf("code", "duello"),
+            orderSearchResults(SearchSortMode.POPULARITY, ranked, "berlino").map { it.id }
         )
     }
 

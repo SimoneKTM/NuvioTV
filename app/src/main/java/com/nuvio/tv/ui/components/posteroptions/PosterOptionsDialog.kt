@@ -36,6 +36,7 @@ import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import com.nuvio.tv.R
 import com.nuvio.tv.core.logo.LogoOverrideStore
+import com.nuvio.tv.core.logo.DescriptionOverrideStore
 import com.nuvio.tv.core.tracking.TrackingMembershipRemovalImpact
 import com.nuvio.tv.core.tracking.TrackingMembershipRemovalConfirmation
 import com.nuvio.tv.core.tracking.LOCAL_LIBRARY_LIST_KEY
@@ -61,7 +62,8 @@ fun PosterOptionsDialog(
     onToggleWatched: () -> Unit,
     onSetCustomLogo: () -> Unit = {},
     onSetCustomPoster: () -> Unit = {},
-    onSetCustomBackdrop: () -> Unit = {}
+    onSetCustomBackdrop: () -> Unit = {},
+    onSetCustomDescription: () -> Unit = {}
 ) {
     val primaryFocusRequester = remember { FocusRequester() }
 
@@ -72,7 +74,9 @@ fun PosterOptionsDialog(
     NuvioDialog(
         onDismiss = onDismiss,
         title = title,
-        subtitle = stringResource(R.string.home_poster_dialog_subtitle)
+        subtitle = stringResource(R.string.home_poster_dialog_subtitle),
+        contentPadding = NuvioTheme.spacing.lg,
+        contentSpacing = NuvioTheme.spacing.sm
     ) {
         Button(
             onClick = onDetails,
@@ -164,6 +168,92 @@ fun PosterOptionsDialog(
             )
         ) {
             Text(stringResource(R.string.poster_action_set_custom_backdrop))
+        }
+        Button(
+            onClick = onSetCustomDescription,
+            modifier = Modifier.fillMaxWidth(),
+            colors = ButtonDefaults.colors(
+                containerColor = NuvioTheme.colors.BackgroundCard,
+                contentColor = NuvioTheme.colors.TextPrimary
+            )
+        ) {
+            Text(stringResource(R.string.poster_action_set_custom_description))
+        }
+    }
+}
+
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+fun CustomDescriptionEditorDialog(
+    initialText: String,
+    hasExisting: Boolean,
+    onSave: (String) -> Unit,
+    onRemove: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    var input by remember(initialText) { androidx.compose.runtime.mutableStateOf(initialText) }
+    val focusRequester = remember { FocusRequester() }
+    val keyboardController = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
+    LaunchedEffect(Unit) { focusRequester.requestFocus() }
+
+    NuvioDialog(
+        onDismiss = onDismiss,
+        title = stringResource(R.string.custom_description_editor_title),
+        subtitle = stringResource(R.string.custom_description_editor_subtitle),
+        width = 720.dp
+    ) {
+        BasicTextField(
+            value = input,
+            onValueChange = { input = it },
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 150.dp, max = 280.dp)
+                .focusRequester(focusRequester)
+                .background(NuvioTheme.colors.BackgroundCard, RoundedCornerShape(12.dp))
+                .border(1.dp, NuvioTheme.colors.Border, RoundedCornerShape(12.dp))
+                .padding(16.dp),
+            singleLine = false,
+            textStyle = MaterialTheme.typography.bodyLarge.copy(color = NuvioTheme.colors.TextPrimary),
+            cursorBrush = androidx.compose.ui.graphics.SolidColor(NuvioTheme.colors.Primary),
+            keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(imeAction = ImeAction.Done),
+            keyboardActions = androidx.compose.foundation.text.KeyboardActions(onDone = {
+                keyboardController?.hide()
+                onSave(input)
+            }),
+            decorationBox = { innerTextField ->
+                Box {
+                    if (input.isBlank()) {
+                        Text(
+                            text = stringResource(R.string.custom_description_editor_hint),
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = NuvioTheme.colors.TextTertiary
+                        )
+                    }
+                    innerTextField()
+                }
+            }
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm)
+        ) {
+            Button(
+                onClick = { keyboardController?.hide(); onSave(input) },
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.colors(containerColor = NuvioTheme.colors.Primary)
+            ) { Text(stringResource(R.string.action_save), maxLines = 1) }
+            Button(
+                onClick = { keyboardController?.hide(); onDismiss() },
+                modifier = Modifier.weight(1f),
+                colors = ButtonDefaults.colors(containerColor = NuvioTheme.colors.BackgroundCard)
+            ) { Text(stringResource(R.string.action_cancel), maxLines = 1) }
+        }
+        if (hasExisting) {
+            Button(
+                onClick = { keyboardController?.hide(); onRemove() },
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.colors(containerColor = NuvioTheme.colors.BackgroundCard)
+            ) { Text(stringResource(R.string.poster_action_remove_custom_description)) }
         }
     }
 }
@@ -402,6 +492,7 @@ fun PosterOptionsHost(
     var editorRemoveLabel by remember(state.target?.id) { androidx.compose.runtime.mutableStateOf<String?>(null) }
     var editorInitial by remember(state.target?.id) { androidx.compose.runtime.mutableStateOf("") }
     var editorHasExisting by remember(state.target?.id) { androidx.compose.runtime.mutableStateOf(false) }
+    var descriptionEditorActive by remember(state.target?.id) { androidx.compose.runtime.mutableStateOf(false) }
 
     fun openEditor(
         store: com.nuvio.tv.core.logo.UrlOverrideStore,
@@ -489,7 +580,8 @@ fun PosterOptionsHost(
                     backdropEditorSubtitle,
                     backdropEditorRemove
                 )
-            }
+            },
+            onSetCustomDescription = { descriptionEditorActive = true }
         )
 
         if (editorActive) {
@@ -509,6 +601,23 @@ fun PosterOptionsHost(
                     editorActive = false
                 },
                 onDismiss = { editorActive = false }
+            )
+        }
+
+        if (descriptionEditorActive) {
+            val existingDescription = DescriptionOverrideStore.current(target.id)
+            CustomDescriptionEditorDialog(
+                initialText = existingDescription.orEmpty(),
+                hasExisting = existingDescription != null,
+                onSave = { text ->
+                    DescriptionOverrideStore.set(target.id, text)
+                    descriptionEditorActive = false
+                },
+                onRemove = {
+                    DescriptionOverrideStore.set(target.id, null)
+                    descriptionEditorActive = false
+                },
+                onDismiss = { descriptionEditorActive = false }
             )
         }
     }

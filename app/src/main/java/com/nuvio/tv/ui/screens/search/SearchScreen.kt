@@ -370,11 +370,11 @@ fun SearchScreen(
     // The left input panel (search bar + virtual keyboard + recents) collapses while focus is
     // on the results grid, giving the posters the full width (4 -> 6 columns transition).
     val focusManager = LocalFocusManager.current
-    // Tastiera nascosta all'ingresso: si apre solo quando il focus arriva
-    // sulla barra (focus del campo) o scende da "Scopri" con GIÙ. Prima era
-    // true e la schermata si apriva già con la tastiera su tutta la colonna
-    // sinistra, rubando la scena al primo punto ("Scopri").
-    var inputAreaActive by remember { mutableStateOf(false) }
+    // Pannello sinistro (barra + tastiera + recenti) già attivo all'ingresso:
+    // la colonna sinistra resta piena anche quando il focus è su "Scopri".
+    // Il focus iniziale non è toccato qui — lo garantisce l'override ON_RESUME
+    // in MainActivity, quindi la tastiera è solo visibilità, non ruba il focus.
+    var inputAreaActive by remember { mutableStateOf(true) }
     var pendingKeyboardFocus by remember { mutableStateOf(false) }
     LaunchedEffect(inputAreaActive, pendingKeyboardFocus) {
         if (inputAreaActive && pendingKeyboardFocus) {
@@ -725,6 +725,7 @@ fun SearchScreen(
                         focusResults = true
                     },
                     firstKeyFocusRequester = keyboardFirstKeyFocusRequester,
+                    searchFieldFocusRequester = searchFocusRequester,
                     // Only bind the right-arrow target while the grid is actually composed:
                     // an unattached FocusRequester fails the move silently (or worse).
                     resultsFocusRequester = if (mergedResults.isNotEmpty()) {
@@ -865,6 +866,9 @@ fun SearchScreen(
                                     inputAreaActive = true
                                     pendingKeyboardFocus = true
                                 }
+                            },
+                            onFirstRowUpPress = {
+                                runCatching { searchFocusRequester.requestFocus() }
                             },
                             showLoadingFooter = uiState.isSearching || hasPendingUnsubmittedQuery,
                             modifier = Modifier.weight(1f)
@@ -1063,27 +1067,37 @@ private fun SearchInputField(
                             return@onPreviewKeyEvent true
                         }
 
+                        // Down from the field goes straight to the results when there
+                        // are any ("direttamente sotto il campo"); only the empty
+                        // state falls back to the keyboard.
                         KeyEvent.KEYCODE_DPAD_DOWN -> {
-                            if (onMoveToKeyboard != null) {
-                                if (keyEvent.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) {
-                                    onMoveToKeyboard()
-                                }
-                                return@onPreviewKeyEvent true
-                            }
                             if (canMoveToResults) {
                                 if (keyEvent.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) {
                                     onMoveToResults()
                                 }
                                 return@onPreviewKeyEvent true
                             }
+                            if (onMoveToKeyboard != null) {
+                                if (keyEvent.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) {
+                                    onMoveToKeyboard()
+                                }
+                                return@onPreviewKeyEvent true
+                            }
                         }
 
+                        // Scopri sits in the same row, left of the field: up jumps
+                        // there directly instead of wrapping around to the results.
                         KeyEvent.KEYCODE_DPAD_UP -> {
-                            if (canMoveToResults &&
-                                keyEvent.nativeKeyEvent.action == KeyEvent.ACTION_DOWN
-                            ) {
-                                onMoveToResults()
-                                return@onPreviewKeyEvent true
+                            if (keyEvent.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) {
+                                if (runCatching { discoverFocusRequester.requestFocus() }
+                                        .getOrDefault(false)
+                                ) {
+                                    return@onPreviewKeyEvent true
+                                }
+                                if (canMoveToResults) {
+                                    onMoveToResults()
+                                    return@onPreviewKeyEvent true
+                                }
                             }
                         }
                     }
@@ -1140,7 +1154,32 @@ private fun SearchInputField(
         // Sort menu: same dropdown the Library uses, parked at the end of the bar so it
         // never sits on top of the results grid (the old chip row did).
         DropdownPicker(
-            modifier = Modifier.width(180.dp),
+            modifier = Modifier
+                .width(180.dp)
+                .onPreviewKeyEvent { keyEvent ->
+                    if (keyEvent.nativeKeyEvent.action != KeyEvent.ACTION_DOWN) {
+                        return@onPreviewKeyEvent false
+                    }
+                    when (keyEvent.nativeKeyEvent.keyCode) {
+                        // Same contract as the field: up = Scopri, down = results.
+                        KeyEvent.KEYCODE_DPAD_UP ->
+                            runCatching { discoverFocusRequester.requestFocus() }
+                                .getOrDefault(false)
+
+                        KeyEvent.KEYCODE_DPAD_DOWN -> {
+                            if (canMoveToResults) {
+                                onMoveToResults()
+                                true
+                            } else {
+                                // No results yet: let the default search find the
+                                // keyboard / empty state below.
+                                false
+                            }
+                        }
+
+                        else -> false
+                    }
+                },
             title = stringResource(R.string.search_sort_title),
             value = stringResource(sortMode.labelRes),
             selectedValue = sortMode.name,
@@ -1260,6 +1299,7 @@ private fun SingleSearchResultsGrid(
     onItemFocused: (itemIndex: Int) -> Unit = {},
     entryFocusRequester: FocusRequester? = null,
     onFirstColumnLeftPress: () -> Unit = {},
+    onFirstRowUpPress: () -> Unit = {},
     showLoadingFooter: Boolean = false,
     interactive: Boolean = true
 ) {
@@ -1272,6 +1312,7 @@ private fun SingleSearchResultsGrid(
     val latestIsItemWatched by rememberUpdatedState(isItemWatched)
     val latestOnItemFocused by rememberUpdatedState(onItemFocused)
     val latestOnFirstColumnLeftPress by rememberUpdatedState(onFirstColumnLeftPress)
+    val latestOnFirstRowUpPress by rememberUpdatedState(onFirstRowUpPress)
 
     LaunchedEffect(entries) {
         val validKeys = entries.mapTo(mutableSetOf()) { it.key() }
@@ -1400,15 +1441,35 @@ private fun SingleSearchResultsGrid(
                         }
                     },
                     modifier = Modifier.then(
-                        if (isFirstColumn && interactive) {
+                        if (interactive && (isFirstColumn || index < columns)) {
                             Modifier.onPreviewKeyEvent { keyEvent ->
-                                if (keyEvent.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_LEFT &&
-                                    keyEvent.nativeKeyEvent.action == KeyEvent.ACTION_DOWN
-                                ) {
-                                    latestOnFirstColumnLeftPress()
-                                    true
-                                } else {
-                                    false
+                                if (keyEvent.nativeKeyEvent.action != KeyEvent.ACTION_DOWN) {
+                                    return@onPreviewKeyEvent false
+                                }
+                                when (keyEvent.nativeKeyEvent.keyCode) {
+                                    KeyEvent.KEYCODE_DPAD_LEFT -> {
+                                        if (isFirstColumn) {
+                                            latestOnFirstColumnLeftPress()
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                    // With the left panel collapsed the Scopri button
+                                    // overlaps the first column, so geometry sends an
+                                    // up-press from the first row there. The field is
+                                    // what's laid out directly above the results, so
+                                    // route the first row's up-press to it instead.
+                                    KeyEvent.KEYCODE_DPAD_UP -> {
+                                        if (index < columns) {
+                                            latestOnFirstRowUpPress()
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    }
+
+                                    else -> false
                                 }
                             }
                         } else {

@@ -7,21 +7,21 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Base per gli override manuali di immagini per titolo (logo, poster,
- * sfondo hero): SharedPreferences + mappa in memoria, così le letture in
+ * Base per gli override manuali per titolo (immagini e descrizione hero):
+ * SharedPreferences + mappa in memoria, così le letture in
  * composizione sono sincrone e il [overrides] StateFlow fa ricomporre i
  * punti di display appena l'utente salva.
  *
  * Chiave = id item (lo stesso usato da hero, card, dettaglio e player).
  * Estende questa classe: [LogoOverrideStore], [PosterOverrideStore],
- * [HeroBackdropOverrideStore].
+ * [HeroBackdropOverrideStore] e [DescriptionOverrideStore].
  */
 open class UrlOverrideStore(private val prefsName: String) {
 
     private lateinit var prefs: SharedPreferences
     private val _overrides = MutableStateFlow<Map<String, String>>(emptyMap())
 
-    /** Mappa id -> URL immagine personalizzata (vuota se nessun override). */
+    /** Mappa id -> valore personalizzato (vuota se nessun override). */
     val overrides: StateFlow<Map<String, String>> = _overrides.asStateFlow()
 
     @Volatile
@@ -42,10 +42,7 @@ open class UrlOverrideStore(private val prefsName: String) {
         }
     }
 
-    /**
-     * Immagine da mostrare: l'override manuale se presente per [itemId],
-     * altrimenti l'originale.
-     */
+    /** Valore da mostrare: l'override manuale se presente, altrimenti l'originale. */
     fun resolve(itemId: String?, original: String?): String? {
         if (itemId == null || !initialized) return original
         return _overrides.value[itemId] ?: original
@@ -56,7 +53,7 @@ open class UrlOverrideStore(private val prefsName: String) {
         itemId?.takeIf { initialized }?.let { _overrides.value[it] }
 
     /**
-     * Impie (o rimuove con null/blank) l'override per [itemId].
+     * Imposta (o rimuove con null/blank) l'override per [itemId].
      * Applica subito alla mappa in memoria: l'UI si aggiorna in tempo reale.
      */
     fun set(itemId: String, url: String?) {

@@ -74,6 +74,7 @@ internal fun SearchVirtualKeyboard(
     onBackspace: () -> Unit,
     onEnter: () -> Unit,
     firstKeyFocusRequester: FocusRequester,
+    searchFieldFocusRequester: FocusRequester? = null,
     resultsFocusRequester: FocusRequester? = null,
     spaceKeyFocusRequester: FocusRequester? = null,
     onFocusChanged: ((Boolean) -> Unit)? = null,
@@ -121,6 +122,13 @@ internal fun SearchVirtualKeyboard(
                                 .then(
                                     if (label == firstKey) {
                                         Modifier.focusRequester(firstKeyFocusRequester)
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                                .then(
+                                    if (searchFieldFocusRequester != null && KEYBOARD_ROWS.first().contains(label)) {
+                                        Modifier.focusProperties { up = searchFieldFocusRequester }
                                     } else {
                                         Modifier
                                     }
