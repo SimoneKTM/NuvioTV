@@ -85,6 +85,7 @@ import com.nuvio.tv.ui.components.ContentCard
 import com.nuvio.tv.ui.components.ContinueWatchingCard
 import com.nuvio.tv.ui.components.ContinueWatchingOptionsDialog
 import com.nuvio.tv.ui.components.ContinueWatchingSection
+import com.nuvio.tv.ui.components.CardGlowElevation
 import com.nuvio.tv.ui.components.EmptyScreenState
 import com.nuvio.tv.ui.components.ErrorState
 import com.nuvio.tv.ui.components.GridContinueWatchingSection
@@ -630,8 +631,10 @@ private fun AnimeModernCatalogRow(
     val layoutDirection = LocalLayoutDirection.current
     val isRtl = layoutDirection == LayoutDirection.Rtl
     val horizontalBringIntoViewSpec = remember(density, defaultBringIntoViewSpec, isRtl) {
-        // La LazyRow parte dal bordo del titolo (96dp): il target leading è 0.
-        val parentStartOffsetPx = 0f
+        // Il viewport parte a 68dp (96dp meno i 28dp del bagliore), ma i
+        // contenuti iniziano a 96dp: la card deve fermarsi sul bordo dei
+        // contenuti, non su quello del viewport.
+        val parentStartOffsetPx = with(density) { CardGlowElevation.toPx() }
         @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
         object : BringIntoViewSpec {
             override val scrollAnimationSpec: AnimationSpec<Float> =
@@ -707,8 +710,13 @@ private fun AnimeModernCatalogRow(
                 state = rowListState,
                 modifier = Modifier
                     .fillMaxWidth()
-                    // Viewport allineato al titolo: niente card sotto il rail.
-                    .padding(start = rowStartPadding)
+                    // Stesso schema della Home: 28dp di spazio effettivo in
+                    // fondo alla riga, così la riga successiva ha lo stesso
+                    // respiro. Il viewport si allunga in su di 28dp e il
+                    // contentPadding riporta giù le card: titolo e card
+                    // restano alla stessa Y.
+                    .offset(y = -CardGlowElevation)
+                    .padding(start = rowStartPadding - CardGlowElevation)
                     .clipToBounds()
                     // SINISTRA sulla prima card porta al rail laterale, non
                     // alla barra alta (in RTL il bordo iniziale è a destra,
@@ -725,7 +733,11 @@ private fun AnimeModernCatalogRow(
                             false
                         }
                     },
-                contentPadding = PaddingValues(start = 0.dp, end = rowStartPadding),
+                contentPadding = PaddingValues(
+                    start = CardGlowElevation,
+                    top = CardGlowElevation,
+                    end = rowStartPadding
+                ),
                 horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.md)
             ) {
                 itemsIndexed(
@@ -813,8 +825,10 @@ private fun AnimeModernContinueWatchingRow(
     val layoutDirection = LocalLayoutDirection.current
     val isRtl = layoutDirection == LayoutDirection.Rtl
     val horizontalBringIntoViewSpec = remember(density, defaultBringIntoViewSpec, isRtl) {
-        // La LazyRow parte dal bordo del titolo (96dp): il target leading è 0.
-        val parentStartOffsetPx = 0f
+        // Il viewport parte a 68dp (96dp meno i 28dp del bagliore), ma i
+        // contenuti iniziano a 96dp: la card deve fermarsi sul bordo dei
+        // contenuti, non su quello del viewport.
+        val parentStartOffsetPx = with(density) { CardGlowElevation.toPx() }
         @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
         object : BringIntoViewSpec {
             override val scrollAnimationSpec: AnimationSpec<Float> =
@@ -859,8 +873,13 @@ private fun AnimeModernContinueWatchingRow(
                 state = rowListState,
                 modifier = Modifier
                     .fillMaxWidth()
-                    // Viewport allineato al titolo: niente card sotto il rail.
-                    .padding(start = rowStartPadding)
+                    // Stesso schema della Home: 28dp di spazio effettivo in
+                    // fondo alla riga, così la riga successiva ha lo stesso
+                    // respiro. Il viewport si allunga in su di 28dp e il
+                    // contentPadding riporta giù le card: titolo e card
+                    // restano alla stessa Y.
+                    .offset(y = -CardGlowElevation)
+                    .padding(start = rowStartPadding - CardGlowElevation)
                     .clipToBounds()
                     // SINISTRA sulla prima card porta al rail laterale, non
                     // alla barra alta (in RTL il bordo iniziale è a destra,
@@ -877,7 +896,11 @@ private fun AnimeModernContinueWatchingRow(
                             false
                         }
                     },
-                contentPadding = PaddingValues(start = 0.dp, end = rowStartPadding),
+                contentPadding = PaddingValues(
+                    start = CardGlowElevation,
+                    top = CardGlowElevation,
+                    end = rowStartPadding
+                ),
                 horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.md)
             ) {
                 itemsIndexed(
