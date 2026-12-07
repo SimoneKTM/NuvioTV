@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -211,6 +212,20 @@ fun CalendarHomeScreen(
                     }.toMap()
                 }
                 val focusedPosterIndexes = remember { mutableStateMapOf<Int, Int>() }
+                // Stati orizzontali per sezione: salendo/scendendo di riga il
+                // focus riparte sempre dalla prima card e la riga non scorre
+                // lateralmente per raggiungere la colonna precedente.
+                val sectionRowStates = remember(
+                    uiState.sections.map { section -> section.label }
+                ) {
+                    uiState.sections.associate { section -> section.label to LazyListState() }
+                }
+                // Segnale per la riga di destinazione: azzera l'indice
+                // memorizzato e aggancia la prima card.
+                var verticalFocusSignal by remember {
+                    mutableStateOf<Pair<String, Int>?>(null)
+                }
+                var verticalFocusNonce by remember { mutableIntStateOf(0) }
                 // rememberSaveable: la destinazione può essere smontata
                 // mentre il dettaglio è in primo piano. Senza, al ritorno
                 // focusedSectionIndex ripartiva da -1 e SU/GIÙ sceglievano
@@ -332,6 +347,48 @@ fun CalendarHomeScreen(
                             },
                             onPosterIndexFocused = { sectionIndex, posterIndex ->
                                 focusedPosterIndexes[sectionIndex] = posterIndex
+                            },
+                            rowState = sectionRowStates.getValue(section.label),
+                            focusFirstSignal = verticalFocusSignal
+                                ?.takeIf { it.first == section.label }
+                                ?.second ?: 0,
+                            onVerticalMove = { direction ->
+                                val targetIndex = index + direction
+                                when {
+                                    // SU dalla prima riga: torna alla hero.
+                                    targetIndex < 0 -> {
+                                        focusScope.launch {
+                                            if (rowsListState.layoutInfo.totalItemsCount > 0) {
+                                                rowsListState.scrollToItem(0)
+                                            }
+                                            runCatching { firstCardFocusRequester.requestFocus() }
+                                        }
+                                        true
+                                    }
+                                    // GIÙ dall'ultima riga: lascia fare alla lista.
+                                    targetIndex >= uiState.sections.size -> false
+                                    else -> {
+                                        val targetSection = uiState.sections[targetIndex]
+                                        val targetRowState =
+                                            sectionRowStates[targetSection.label]
+                                        if (targetRowState != null) {
+                                            focusScope.launch {
+                                                // Se la sezione è fuori dalla finestra
+                                                // verticale la compone; poi la sezione
+                                                // stessa azzera l'indice e aggancia la 0.
+                                                if (targetRowState.layoutInfo.totalItemsCount == 0) {
+                                                    rowsListState.scrollToItem(targetIndex + 1)
+                                                }
+                                                verticalFocusNonce += 1
+                                                verticalFocusSignal =
+                                                    targetSection.label to verticalFocusNonce
+                                            }
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                }
                             }
                         )
                     }
@@ -753,18 +810,32 @@ private fun CalendarSection(
     posterFocusRequesters: List<FocusRequester> = emptyList(),
     sectionIndex: Int = 0,
     onPosterFocused: (Int) -> Unit = {},
-    onPosterIndexFocused: (Int, Int) -> Unit = { _, _ -> }
+    onPosterIndexFocused: (Int, Int) -> Unit = { _, _ -> },
+    rowState: LazyListState = rememberLazyListState(),
+    focusFirstSignal: Int = 0,
+    onVerticalMove: (Int) -> Boolean = { false }
 ) {
-    val rowState = rememberLazyListState()
     // Indice della card focalizzata nella riga: serve a fermare SINISTRA
     // sulla prima card e a consegnare il focus al rail, mai alla barra alta.
     var focusedItemIndex by remember(section.label) { mutableIntStateOf(0) }
     val focusPrimeRail = LocalFocusPrimeRail.current
-    // Chi ha bisogno di agganciare il primo poster (GIÙ dall'hero o ritorno
-    // dal dettaglio) passa il proprio requester: quello interno resta il
-    // target di focusRestorer.
+    // Chi ha bisogno di agganciare il primo poster (GIÙ dall'hero o
+    // movimento verticale tra righe) passa il proprio requester: quello
+    // interno resta il target del segnale focusFirstSignal.
     val ownFirstPosterRequester = remember(section.label) { FocusRequester() }
     val firstPosterRequester = posterFocusRequesters.firstOrNull() ?: ownFirstPosterRequester
+
+    // Movimento verticale verso questa riga: azzera l'indice ricordato,
+    // riporta la striscia a sinistra e aggancia la card 0.
+    LaunchedEffect(focusFirstSignal) {
+        if (focusFirstSignal > 0) {
+            focusedItemIndex = 0
+            if (rowState.layoutInfo.totalItemsCount > 0) {
+                rowState.scrollToItem(0)
+            }
+            runCatching { firstPosterRequester.requestFocus() }
+        }
+    }
 
     // Spec orizzontale della riga: la LazyRow vive dentro lo spec verticale
     // della lista, che altrimenti interpreterebbe le richieste di scorrimento
@@ -850,21 +921,20 @@ private fun CalendarSection(
             horizontalArrangement = Arrangement.spacedBy(20.dp),
             modifier = Modifier
                 .focusGroup()
-                .focusRestorer {
-                    // Ripristina l'ultimo poster focalizzato, non il primo:
-                    // al ritorno dal dettaglio il focus deve restare dove
-                    // l'utente lo aveva lasciato.
-                    val idx = focusedItemIndex
-                        .coerceIn(0, (section.items.size - 1).coerceAtLeast(0))
-                    posterFocusRequesters.getOrNull(idx) ?: firstPosterRequester
-                }
-                // SU/GIÙ restano al focus search + rowsList*Recovery della
-                // LazyColumn (stesso comportamento di DAZN): niente salti di
-                // sezione o scroll automatici dei poster. Qui resta solo
-                // SINISTRA dalla prima card, che consegna il focus al rail.
+                // Niente focusRestorer: il ritorno dal dettaglio è già
+                // ripristinato dal parent con requestFocusAfterFrames, mentre
+                // qui il focus verticale deve poter agganciare la card 0.
+                // SU/GIÙ: la riga adiacente riparte dalla prima card, senza
+                // scorrere lateralmente sulla colonna della card precedente.
+                // SINISTRA dalla prima card consegna il focus al rail.
                 .onPreviewKeyEvent { event ->
                     if (event.type != KeyEventType.KeyDown) {
                         return@onPreviewKeyEvent false
+                    }
+                    if (event.key == Key.DirectionUp || event.key == Key.DirectionDown) {
+                        return@onPreviewKeyEvent onVerticalMove(
+                            if (event.key == Key.DirectionUp) -1 else 1
+                        )
                     }
                     val backwardKey = if (isRtl) Key.DirectionRight else Key.DirectionLeft
                     if (event.key == backwardKey && focusedItemIndex <= 0) {
