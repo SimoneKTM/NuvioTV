@@ -422,11 +422,22 @@ internal fun ModernHomeRowsList(
                     scrollableState = verticalRowListState,
                     onFastScrollingChanged = onFastScrollingChanged,
                     shouldHaltForward = {
+                        // Già arrivati sull'ultima riga: la corsa termina qui.
+                        // Senza questo, tenendo GIÙ la lista continuava a
+                        // scorrere nel padding inferiore (viewport-sized) finché
+                        // l'ultima riga non risultava interamente visibile,
+                        // spostando tutta la pagina di ~30px e lasciando il
+                        // vuoto sotto ("si blocca a metà").
+                        val lastRow = carouselRows.list.lastOrNull()
+                        val activeIsLastRow = lastRow != null &&
+                            activeRowKey.value == lastRow.key
                         val info = verticalRowListState.layoutInfo
                         val lastIdx = carouselRows.list.size - 1
                         val lastVisible = info.visibleItemsInfo.lastOrNull { it.index == lastIdx }
-                        lastIdx >= 0 && lastVisible != null &&
-                            lastVisible.offset + lastVisible.size <= info.viewportEndOffset
+                        activeIsLastRow || (
+                            lastIdx >= 0 && lastVisible != null &&
+                                lastVisible.offset + lastVisible.size <= info.viewportEndOffset
+                            )
                     },
                     resolveVerticalLanding = { sign ->
                         val layoutInfo = verticalRowListState.layoutInfo

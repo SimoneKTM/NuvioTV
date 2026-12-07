@@ -106,8 +106,11 @@ fun ModernHomeContent(
     lastEnrichedPreview: MetaPreview? = null,
     enrichedPreviews: Map<String, MetaPreview> = emptyMap(),
     failedEnrichmentIds: Set<String> = emptySet(),
-    // Gate traduzioni della hero (vedi HomeViewModel.gatedHeroDescription):
-    // impedisce il "flash inglese" al cambio di focus.
+    // Cambia a ogni traduzione avviata/terminata: invalida il gate della
+    // hero anche quando la descrizione non cambia (testo già in italiano).
+    previewTranslationRevision: Long = 0L,
+    // Traduzioni della hero (vedi HomeViewModel.gatedHeroDescription):
+    // usa la traduzione già pronta, altrimenti mostra subito il testo grezzo.
     gatedHeroDescription: (String?, String?) -> String? = { _, raw -> raw },
     trailerPreviewUrls: Map<String, String> = emptyMap(),
     trailerPreviewAudioUrls: Map<String, String> = emptyMap(),
@@ -686,7 +689,7 @@ fun ModernHomeContent(
             // dentro il derivedStateOf: al salvataggio la hero si aggiorna subito.
             val heroBackdropOverrides by HeroBackdropOverrideStore.overrides.collectAsState()
 
-            val resolvedHeroState = remember(activeCarouselItemState, enrichedPreviews, enrichingItemId, heroItem, uiState.heroEnrichmentEnabled, failedEnrichmentIds) {
+            val resolvedHeroState = remember(activeCarouselItemState, enrichedPreviews, enrichingItemId, heroItem, uiState.heroEnrichmentEnabled, failedEnrichmentIds, previewTranslationRevision) {
                 derivedStateOf {
                     val activeCarouselItem = activeCarouselItemState.value
                     val activeItemId = activeCarouselItem?.metaPreview?.id
@@ -1178,6 +1181,33 @@ fun ModernHomeContent(
             // Stick 1GB ogni decode a freddo costava 90-130ms di frame janky:
             // era la differenza percepita "Nuvio è più lenta di Prime".
             val heroPrefetchContext = LocalContext.current
+            // "Ultime Uscite" nasce dopo il calendario: quando la riga appare,
+            // il prefetch dei vicini è già passato e la sua hero partiva da
+            // nero al primo ingresso. Riscalda i primi tre backdrop appena la
+            // riga esiste (o cambia artwork), così lo swap è immediato.
+            val latestReleaseHeroPrefetchUrls = remember(carouselRows) {
+                carouselRows.list
+                    .firstOrNull { it.catalogId == LATEST_RELEASE_CATALOG_ID }
+                    ?.items?.list
+                    ?.take(3)
+                    ?.mapNotNull { item ->
+                        (item.heroPreview.backdrop ?: item.heroPreview.imageUrl)
+                            ?.takeIf { it.isNotBlank() }
+                    }
+                    .orEmpty()
+            }
+            LaunchedEffect(latestReleaseHeroPrefetchUrls) {
+                if (latestReleaseHeroPrefetchUrls.isEmpty()) return@LaunchedEffect
+                val loader = heroPrefetchContext.imageLoader
+                latestReleaseHeroPrefetchUrls.forEach { url ->
+                    loader.enqueue(
+                        ImageRequest.Builder(heroPrefetchContext)
+                            .data(url)
+                            .size(heroMediaWidthPx, heroMediaHeightPx)
+                            .build()
+                    )
+                }
+            }
             LaunchedEffect(activeHeroItemKey, activeRow, heroMediaWidthPx, heroMediaHeightPx, enrichedPreviews) {
                 val row = activeRow ?: return@LaunchedEffect
                 val loader = heroPrefetchContext.imageLoader
@@ -1217,6 +1247,13 @@ fun ModernHomeContent(
                     )
                 }
                 row.items.list.getOrNull(clampedActiveItemIndex)?.let { active ->
+                    // Anche la backdrop ATTIVA va riscaldata: al primo
+                    // ingresso nella riga la hero la chiedeva solo al momento
+                    // dello swap, partendo da nero ("immagini caricate in
+                    // ritardo"). L'enqueue si unisce alla richiesta già in
+                    // corso, quindi non duplica il download.
+                    enqueueHero(active.heroPreview.backdrop?.takeIf { it.isNotBlank() }
+                        ?: active.heroPreview.imageUrl?.takeIf { it.isNotBlank() })
                     prefetchLogo(
                         active.metaPreview?.id?.let { enrichedPreviews[it]?.logo }
                             ?: active.heroPreview.logo?.takeIf { it.isNotBlank() }
@@ -1246,14 +1283,19 @@ fun ModernHomeContent(
                 }
             }
 
-            // Prefetch di TUTTI i loghi già noti (enrichment o catalogo), a
-            // partire dalla riga attiva e allontanandosi: l'hero cambia appena
-            // il focus si muove, quindi se il logo non è già in cache la
-            // scritta compariva prima del logo e alcuni loghi non finivano
-            // nemmeno in memoria ("non riesce a caricare tutti i loghi").
-            // Il set dedupla perché l'effetto si ri-attiva a ogni enrichment.
+            // Prefetch dei loghi già noti (enrichment o catalogo), a partire
+            // dalla riga attiva e allontanandosi: l'hero cambia appena il
+            // focus si muove, quindi se il logo non è già in cache la scritta
+            // compariva prima del logo. Il set dedupla perché l'effetto si
+            // ri-attiva a ogni enrichment.
+            // Cap a 40 e partenza ritardata: con 120 richieste in coda i
+            // poster visibili (soprattutto quelli delle righe nuove mentre si
+            // scorre) aspettavano dietro ai loghi, lasciando le card grigie
+            // per diversi secondi. I loghi dell'hero attivo e dei vicini
+            // restano coperti dal prefetch dedicato qui sopra.
             val prefetchedLogoUrls = remember { mutableSetOf<String>() }
             LaunchedEffect(activeRow, enrichedPreviews, carouselRows) {
+                delay(900)
                 val loader = heroPrefetchContext.imageLoader
                 val (logoWidthPx, logoHeightPx) = with(localDensity) {
                     300.dp.roundToPx() to 72.dp.roundToPx()
@@ -1266,9 +1308,9 @@ fun ModernHomeContent(
                     rows.indices.sortedBy { kotlin.math.abs(it - center) }
                 }
                 for (rowIndex in order) {
-                    if (prefetchedLogoUrls.size >= 120) break
+                    if (prefetchedLogoUrls.size >= 40) break
                     for (item in rows[rowIndex].items.list) {
-                        if (prefetchedLogoUrls.size >= 120) break
+                        if (prefetchedLogoUrls.size >= 40) break
                         val url = item.metaPreview?.id?.let { enrichedPreviews[it]?.logo }
                             ?: item.heroPreview.logo?.takeIf { it.isNotBlank() }
                             ?: item.heroPreview.frozenLogoUrl?.takeIf { it.isNotBlank() }

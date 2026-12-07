@@ -595,29 +595,54 @@ class TmdbMetadataService(
                 val logoPath = images?.logos?.let {
                     selectBestLocalizedImagePath(it, normalizedLanguage)
                 }
+                // I dettagli TMDB già scaricati contengono anche status,
+                // generi, durata e lingua: esponiamoli pure nella variante
+                // leggera (nessuna chiamata in più). Così la hero di "Ultime
+                // Uscite" mostra gli stessi badge delle altre righe
+                // ("In corso"/"Terminata", genere, durata) invece di restare
+                // nuda fino all'apertura della scheda dettaglio.
+                val status = details?.status?.trim()?.takeIf { it.isNotBlank() }
+                val genres = details?.genres?.mapNotNull { genre ->
+                    genre.name.trim().takeIf { it.isNotBlank() }
+                } ?: emptyList()
+                val releaseInfo = if (tmdbType == "tv") {
+                    details?.firstAirDate.yearPart()?.let { startYear ->
+                        buildShowYearRange(startYear, details?.lastAirDate.yearPart(), status)
+                    }
+                } else {
+                    details?.releaseDate.yearPart()
+                }
+                val runtime = details?.runtime ?: details?.episodeRunTime?.firstOrNull()
+                val countries = details?.productionCountries
+                    ?.mapNotNull { country ->
+                        country.iso31661?.trim()?.uppercase(Locale.US)?.takeIf { it.isNotBlank() }
+                    }
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: details?.originCountry?.takeIf { it.isNotEmpty() }
+                val language = details?.originalLanguage?.takeIf { it.isNotBlank() }
                 val enrichment = TmdbEnrichment(
                     localizedTitle = null,
                     description = details?.overview?.takeIf { it.isNotBlank() },
-                    genres = emptyList(),
+                    genres = genres,
                     backdrop = buildImageUrl(details?.backdropPath, size = "w1280"),
                     logo = buildImageUrl(logoPath, size = "w780"),
                     poster = buildImageUrl(details?.posterPath, size = "w500"),
                     directorMembers = emptyList(),
                     writerMembers = emptyList(),
                     castMembers = emptyList(),
-                    releaseInfo = null,
-                    rating = null,
-                    runtimeMinutes = null,
+                    releaseInfo = releaseInfo,
+                    rating = details?.voteAverage,
+                    runtimeMinutes = runtime,
                     director = emptyList(),
                     writer = emptyList(),
                     productionCompanies = emptyList(),
                     networks = emptyList(),
                     ageRating = null,
-                    status = null,
-                    countries = null,
-                    language = null,
-                    collectionId = null,
-                    collectionName = null
+                    status = status,
+                    countries = countries,
+                    language = language,
+                    collectionId = details?.belongsToCollection?.id,
+                    collectionName = details?.belongsToCollection?.name
                 )
                 putBounded(artworkCache, cacheKey, enrichment, MAX_ARTWORK_CACHE_ENTRIES)
                 requestDeferred.complete(enrichment)

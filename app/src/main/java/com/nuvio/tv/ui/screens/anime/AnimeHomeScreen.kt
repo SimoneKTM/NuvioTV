@@ -98,9 +98,9 @@ import com.nuvio.tv.ui.screens.home.ClassicFocusGradientBackdrop
 import com.nuvio.tv.ui.screens.home.ContinueWatchingItem
 import com.nuvio.tv.ui.screens.home.HeroPreview
 import com.nuvio.tv.ui.screens.home.HeroTitleBlock
-import com.nuvio.tv.ui.screens.home.HERO_DESC_RESERVE
+import com.nuvio.tv.ui.screens.home.MODERN_HERO_TOP_GAP
 import com.nuvio.tv.ui.screens.home.MODERN_HERO_MEDIA_WIDTH_FRACTION
-import com.nuvio.tv.ui.screens.home.MODERN_HERO_TEXT_LIFT
+
 import com.nuvio.tv.ui.screens.home.clipPastRowStartEdge
 import com.nuvio.tv.ui.screens.home.MODERN_HERO_TEXT_WIDTH_FRACTION
 import com.nuvio.tv.ui.screens.home.MODERN_ROW_HEADER_FOCUS_INSET
@@ -1102,18 +1102,16 @@ private fun AnimeModernHero(
             portraitMode = !useLandscapePosters,
             trailerPlaying = { shouldPlayTrailer && trailerFirstFrameRendered && !trailerEnded },
             modifier = Modifier
-                .align(Alignment.BottomStart)
-                // Tutto il blocco testo dell'hero parte sotto la banda nera
-                // della barra: il logo non resta più mezzo coperto dalla striscia.
-                // -HERO_DESC_RESERVE: lo spazio sottratto finisce alla sinossi,
-                // che altrimenti (con la riga premi in più) si riduceva a una
-                // fettina invisibile sotto i badge — "quando compare 'vinti 3
-                // premi' la descrizione non esce".
+                // Stessa struttura della Home moderna: blocco ancorato in
+                // alto, subito sotto la banda della barra, così logo/meta/
+                // sinossi restano sempre nella stessa posizione anche quando
+                // la sinossi è corta (prima era ancorato in basso e scendeva).
+                .align(Alignment.TopStart)
                 .padding(
-                    top = TOP_BAR_BAND_HEIGHT,
+                    top = TOP_BAR_BAND_HEIGHT + MODERN_HERO_TOP_GAP,
                     start = 96.dp,
                     end = NuvioTheme.spacing.xxxl,
-                    bottom = rowsViewportHeight + NuvioTheme.spacing.lg + MODERN_HERO_TEXT_LIFT - HERO_DESC_RESERVE
+                    bottom = rowsViewportHeight + NuvioTheme.spacing.lg
                 )
                 .fillMaxWidth(MODERN_HERO_TEXT_WIDTH_FRACTION)
         )

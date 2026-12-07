@@ -27,6 +27,7 @@ interface HomeRouteViewModelInternal {
     val lastEnrichedPreview: StateFlow<MetaPreview?>
     val enrichedPreviews: StateFlow<Map<String, MetaPreview>>
     val failedEnrichmentIds: StateFlow<Set<String>>
+    val previewTranslationRevision: StateFlow<Long>
     
     fun onEvent(event: HomeEvent)
     fun requestTrailerPreview(item: MetaPreview)
@@ -47,10 +48,10 @@ interface HomeRouteViewModelInternal {
     fun preloadAdjacentItem(item: MetaPreview)
 
     /**
-     * Gate "flash inglese" della hero: restituisce il testo che la hero può
-     * mostrare per [itemId] — la traduzione già pronta (pending o cache) al
-     * posto del grezzo, null finché ML Kit lavora, il grezzo originale solo
-     * quando non è traducibile o la traduzione è fallita.
+     * Testo che la hero mostra per [itemId]: la traduzione già pronta
+     * (pending o cache) al posto del grezzo, altrimenti il grezzo stesso.
+     * Non restituisce mai null se il grezzo esiste: una hero senza sinossi
+     * in attesa di ML Kit costringeva a cambiare focus per farla comparire.
      */
     fun gatedHeroDescription(itemId: String?, rawDescription: String?): String?
 }
@@ -178,6 +179,7 @@ internal fun ModernHomeRoute(
     val lastEnrichedPreview = viewModel.lastEnrichedPreview.collectAsStateWithLifecycle()
     val enrichedPreviews = viewModel.enrichedPreviews.collectAsStateWithLifecycle()
     val failedEnrichmentIds = viewModel.failedEnrichmentIds.collectAsStateWithLifecycle()
+    val previewTranslationRevision = viewModel.previewTranslationRevision.collectAsStateWithLifecycle()
     val requestTrailerPreview = remember(viewModel) {
         { itemId: String, title: String, releaseInfo: String?, apiType: String ->
             viewModel.requestTrailerPreview(itemId, title, releaseInfo, apiType)
@@ -211,6 +213,7 @@ internal fun ModernHomeRoute(
         lastEnrichedPreview = lastEnrichedPreview.value,
         enrichedPreviews = enrichedPreviews.value,
         failedEnrichmentIds = failedEnrichmentIds.value,
+        previewTranslationRevision = previewTranslationRevision.value,
         trailerPreviewUrls = viewModel.trailerPreviewUrls,
         trailerPreviewAudioUrls = viewModel.trailerPreviewAudioUrls,
         onNavigateToDetail = onNavigateToDetail,

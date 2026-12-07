@@ -256,7 +256,9 @@ internal fun ModernHeroMediaLayer(
         // Richiama il backdrop già decodificato e sfocato solo in una fascia
         // bassa: la sfumatura del layer lascia intravedere la foto fuori
         // fuoco sotto quella nitida, prima che il gradiente la porti al nero.
-        // È un render target stretto (64dp), non un blur live a schermo intero.
+        // Fascia volutamente bassa (40dp) e molto tenue: deve solo
+        // ammorbidire il passaggio hero/poster, non creare una banda
+        // sfocata visibile. Il grosso della separazione lo fa il gradiente.
         if (fillModel != null && !shouldPlay) {
             AsyncImage(
                 model = fillModel,
@@ -265,14 +267,15 @@ internal fun ModernHeroMediaLayer(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .height(64.dp)
+                    .height(40.dp)
                     .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
                     .drawWithCache {
                         val blurReveal = Brush.verticalGradient(
                             colorStops = arrayOf(
                                 0.0f to Color.Transparent,
-                                0.36f to Color.White.copy(alpha = 0.42f),
-                                1.0f to Color.White.copy(alpha = 0.82f)
+                                0.45f to Color.White.copy(alpha = 0.08f),
+                                0.78f to Color.White.copy(alpha = 0.22f),
+                                1.0f to Color.White.copy(alpha = 0.40f)
                             )
                         )
                         onDrawWithContent {
@@ -358,7 +361,7 @@ internal fun ModernHeroGradientLayer(
                 // parte della Hero. Lascia ancora trasparire un filo del
                 // backdrop sul bordo, così il passaggio alle righe non sembra
                 // un taglio netto.
-                val bottomStripStartY = size.height * if (fullScreen) 0.58f else 0.66f
+                val bottomStripStartY = size.height * if (fullScreen) 0.58f else 0.60f
                 val verticalGradient = Brush.verticalGradient(
                     colorStops = if (fullScreen) {
                         arrayOf(
@@ -370,10 +373,10 @@ internal fun ModernHeroGradientLayer(
                     } else {
                         arrayOf(
                             0.0f to Color.Transparent,
-                            0.34f to bgColor.copy(alpha = 0.08f),
-                            0.68f to bgColor.copy(alpha = 0.38f),
-                            0.90f to bgColor.copy(alpha = 0.76f),
-                            1.0f to bgColor.copy(alpha = 0.92f)
+                            0.30f to bgColor.copy(alpha = 0.10f),
+                            0.62f to bgColor.copy(alpha = 0.45f),
+                            0.86f to bgColor.copy(alpha = 0.82f),
+                            1.0f to bgColor
                         )
                     },
                     startY = bottomStripStartY,

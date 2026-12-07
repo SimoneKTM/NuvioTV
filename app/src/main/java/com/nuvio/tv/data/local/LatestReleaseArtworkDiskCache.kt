@@ -25,6 +25,22 @@ internal class LatestReleaseArtworkDiskCache(
         val poster: String? = null,
         val background: String? = null,
         val description: String? = null,
+        // Lingua in cui TMDB ha restituito [description]: evita di mostrare
+        // una sinossi nella lingua sbagliata dopo un cambio lingua.
+        val descriptionLanguage: String? = null,
+        // Metadati della hero, così "In corso"/"Terminata", genere e durata
+        // sono già pronti al riavvio senza aspettare la rete.
+        val status: String? = null,
+        val genres: List<String>? = null,
+        val runtime: String? = null,
+        val language: String? = null,
+        // true solo quando i dettagli TMDB sono stati effettivamente
+        // applicati (impostazione "Dettagli" attiva). Le entry salvate con
+        // "Dettagli" spento restano false: attivandola, l'arricchimento
+        // viene rifatto e lo status arriva alla hero. Evita anche di
+        // ripetere la chiamata a ogni riavvio quando TMDB non fornisce
+        // status/durata.
+        val detailsApplied: Boolean = false,
         val fetchedAtMs: Long = 0L
     )
 

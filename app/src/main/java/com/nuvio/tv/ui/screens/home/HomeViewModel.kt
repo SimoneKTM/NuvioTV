@@ -141,12 +141,6 @@ class HomeViewModel @Inject constructor(
         // la descrizione restava inglese a lungo anche quando il secondo
         // tentativo sarebbe riuscito subito.
         private const val PREVIEW_TRANSLATION_RETRY_DELAY_MS = 1_500L
-        // Se una rivendicazione (claim) di traduzione supera questo limite
-        // senza che l'italiano arrivi in cache, il gate della hero smette di
-        // nascondere la sinossi e pubblica il testo grezzo: meglio vedere il
-        // testo non ancora tradotto che una descrizione che "non compare
-        // proprio" per tutta la sessione (claim rimasta bloccata).
-        private const val PREVIEW_CLAIM_HIDE_MAX_MS = 8_000L
 
         private fun <K, V> createLruMap(maxSize: Int): MutableMap<K, V> {
             val lru = object : LinkedHashMap<K, V>(maxSize + 4, 0.75f, true) {
@@ -215,6 +209,22 @@ class HomeViewModel @Inject constructor(
 
     internal val _enrichedPreviews = MutableStateFlow<Map<String, MetaPreview>>(emptyMap())
     override val enrichedPreviews: StateFlow<Map<String, MetaPreview>> = _enrichedPreviews.asStateFlow()
+
+    /**
+     * Cambia ogni volta che una traduzione di anteprima parte o termina.
+     * La hero decide cosa mostrare dentro un derivedStateOf che legge mappe
+     * non osservabili (pending/claim): quando la traduzione finiva senza
+     * modificare la descrizione (testo TMDB già italiano) nessuno stato
+     * Compose cambiava e la sinossi restava nascosta finché non si cambiava
+     * focus. Questa revisione forza la rivalutazione del gate.
+     */
+    internal val _previewTranslationRevision = MutableStateFlow(0L)
+    override val previewTranslationRevision: StateFlow<Long> =
+        _previewTranslationRevision.asStateFlow()
+
+    private fun bumpPreviewTranslationRevision() {
+        _previewTranslationRevision.update { it + 1L }
+    }
 
     /** Last description already handed to the translator, per item. */
     private val previewTranslationProcessed: MutableMap<String, String> = createLruMap(MAX_ENRICHMENT_CACHE_SIZE)
@@ -354,29 +364,12 @@ class HomeViewModel @Inject constructor(
             metadataTextTranslator.peekCachedTranslation(language, raw)
         }.getOrNull()
         if (cached != null && cached != raw) return cached
-        val claimed = itemId != null && synchronized(previewTranslationLock) {
-            previewTranslationProcessed[itemId] == raw
-        }
-        if (!claimed) return raw
-        // Nascondi la sinossi SOLO mentre la traduzione è davvero in corso
-        // (pending, in coda o job attivo): un claim rimasto bloccato da un
-        // job morto senza cleanup lasciava l'hero senza descrizione per
-        // sempre ("la descrizione non compare"). Claim senza lavoro attivo →
-        // si pubblica subito il grezzo.
-        val inFlight = itemId != null && synchronized(previewTranslationLock) {
-            pendingPreviewTranslations.containsKey(itemId) ||
-                backgroundTranslationQueue.any { it.first == itemId } ||
-                focusPreviewTranslationJob?.isActive == true
-        }
-        if (!inFlight) return raw
-        // Claim recente → la traduzione è davvero in corso: la sinossi resta
-        // nascosta per l'attesa. Claim vecchia → job morto senza cleanup (o
-        // traduzione andata perduta): pubblica il grezzo invece di tenere
-        // l'hero senza descrizione per sempre.
-        val claimedAt = itemId?.let { previewTranslationClaimedAt[it] } ?: 0L
-        val freshClaim = claimedAt > 0L &&
-            (System.currentTimeMillis() - claimedAt) < PREVIEW_CLAIM_HIDE_MAX_MS
-        return if (freshClaim) null else raw
+        // Mostra SEMPRE il testo grezzo mentre la traduzione è in corso:
+        // con le sinossi TMDB già in italiano il job non cambia nulla e
+        // nasconderle lasciava la hero vuota finché non si cambiava focus
+        // ("la descrizione non compare"). Meglio un testo che si italianizza
+        // un istante dopo che una hero senza sinossi.
+        return raw
     }
 
     /**
@@ -474,6 +467,16 @@ class HomeViewModel @Inject constructor(
 
     /** Corpo della traduzione di un preview: tentativi, apply e pending. */
     private suspend fun runPreviewTranslation(id: String, description: String) {
+        try {
+            runPreviewTranslationInternal(id, description)
+        } finally {
+            // Anche quando la traduzione non cambia la descrizione (testo già
+            // in italiano) la hero deve rivalutare il gate e mostrarla.
+            bumpPreviewTranslationRevision()
+        }
+    }
+
+    private suspend fun runPreviewTranslationInternal(id: String, description: String) {
         var translated: String? = null
         var alreadyLocalizedFast = false
         for (attempt in 0 until PREVIEW_TRANSLATION_MAX_ATTEMPTS) {
@@ -1315,6 +1318,13 @@ class HomeViewModel @Inject constructor(
                     // Primo publish immediato: gli item che hanno già un logo
                     // (sessione precedente o Trakt) appaiono subito.
                     publishLatestReleaseItems(withCachedArtwork)
+                    // Prepara la sinossi italiana dei primi titoli della riga
+                    // (quelli che la hero mostra appena si entra): quando il
+                    // focus arriva, il gate trova la traduzione già pronta e
+                    // non mostra mai l'inglese del calendario.
+                    withCachedArtwork.take(TRAILER_ROW_PREFETCH_COUNT).forEach { item ->
+                        schedulePreviewDescriptionTranslation(item.meta.id, item.meta)
+                    }
                     // Poi la riga si riempie in modo incrementale: ogni titolo
                     // arricchito viene pubblicato appena pronto, senza aspettare
                     // il completamento di tutti (l'awaitAll precedente teneva la
@@ -1326,6 +1336,7 @@ class HomeViewModel @Inject constructor(
 
     private fun applyCachedLatestReleaseArtwork(items: List<CalendarItem>): List<CalendarItem> {
         if (items.isEmpty()) return items
+        val settings = currentTmdbSettings
         return items.map { item ->
             val cached = latestReleaseArtworkCache.get(item.meta.id) ?: return@map item
             var meta = item.meta
@@ -1338,8 +1349,35 @@ class HomeViewModel @Inject constructor(
             if (meta.background.isNullOrBlank() && !cached.background.isNullOrBlank()) {
                 meta = meta.copy(background = cached.background)
             }
-            if (meta.description.isNullOrBlank() && !cached.description.isNullOrBlank()) {
-                meta = meta.copy(description = cached.description)
+            // La sinossi TMDB (già nella lingua dell'utente) vince su quella
+            // del calendario Trakt, spesso in inglese. Prima veniva applicata
+            // solo se la card non aveva alcuna descrizione: così la hero
+            // mostrava l'inglese finché l'arricchimento online non lo
+            // sostituiva ("descrizioni caricate in ritardo").
+            // La sinossi si applica sempre, anche con "Informazioni di base"
+            // spento: la hero di "Ultime Uscite" deve descrivere ogni titolo,
+            // e alcuni (es. The Gallerist) non hanno overview nel calendario.
+            val cachedDescription = cached.description?.takeIf { it.isNotBlank() }
+            val cachedDescriptionMatchesLanguage = cached.descriptionLanguage.isNullOrBlank() ||
+                cached.descriptionLanguage.equals(settings.language, ignoreCase = true)
+            if (cachedDescription != null && cachedDescriptionMatchesLanguage &&
+                meta.description != cachedDescription
+            ) {
+                meta = meta.copy(description = cachedDescription)
+            }
+            if (settings.useBasicInfo && meta.genres.isEmpty() && !cached.genres.isNullOrEmpty()) {
+                meta = meta.copy(genres = cached.genres)
+            }
+            if (settings.useDetails) {
+                if (meta.status.isNullOrBlank() && !cached.status.isNullOrBlank()) {
+                    meta = meta.copy(status = cached.status)
+                }
+                if (meta.runtime.isNullOrBlank() && !cached.runtime.isNullOrBlank()) {
+                    meta = meta.copy(runtime = cached.runtime)
+                }
+            }
+            if (meta.language.isNullOrBlank() && !cached.language.isNullOrBlank()) {
+                meta = meta.copy(language = cached.language)
             }
             if (meta == item.meta) item else item.copy(meta = meta)
         }
@@ -1377,11 +1415,30 @@ class HomeViewModel @Inject constructor(
         val settings = currentTmdbSettings
         if (!settings.enabled) return
         val pending = items.filter { item ->
+            val cached = latestReleaseArtworkCache.get(item.meta.id)
+            val languageChanged = !cached?.descriptionLanguage.isNullOrBlank() &&
+                !cached.descriptionLanguage.equals(settings.language, ignoreCase = true)
+            val needsArtwork = item.meta.logo.isNullOrBlank() ||
+                item.meta.background.isNullOrBlank() ||
+                item.meta.poster.isNullOrBlank()
+            // La descrizione serve alla hero di "Ultime Uscite" a
+            // prescindere da "Informazioni di base": se manca, va chiesta a
+            // TMDB (nella lingua dell'utente) almeno una volta.
+            val needsDescription = cached?.detailsApplied != true &&
+                item.meta.description.isNullOrBlank()
+            // Se la cache dice che i dettagli sono già stati applicati, non
+            // rifare la chiamata solo perché TMDB non fornisce status/durata
+            // (es. film già "Released" o serie senza episode_run_time).
+            // detailsApplied è false quando "Dettagli" era spento: così,
+            // attivandolo, la chiamata viene rifatta e lo status arriva.
+            val needsDetails = cached?.detailsApplied != true &&
+                ((settings.useBasicInfo && item.meta.genres.isEmpty()) ||
+                    (settings.useDetails && (
+                        item.meta.status.isNullOrBlank() ||
+                            item.meta.runtime.isNullOrBlank()
+                        )))
             item.meta.id !in latestReleaseArtworkIds &&
-                (item.meta.logo.isNullOrBlank() ||
-                    item.meta.background.isNullOrBlank() ||
-                    item.meta.poster.isNullOrBlank() ||
-                    item.meta.description.isNullOrBlank())
+                (needsArtwork || needsDescription || needsDetails || languageChanged)
         }
         if (pending.isEmpty()) return
 
@@ -1416,23 +1473,64 @@ class HomeViewModel @Inject constructor(
                                     poster = enrichment.poster ?: meta.poster
                                 )
                             }
-                            if (settings.useBasicInfo) {
-                                meta = meta.copy(description = enrichment.description ?: meta.description)
+                            // La sinossi arriva sempre (TMDB è interrogato
+                            // nella lingua dell'utente): serve alla hero di
+                            // "Ultime Uscite" anche con "Informazioni di base"
+                            // spento, altrimenti i titoli senza overview nel
+                            // calendario Trakt restano senza testo.
+                            if (!enrichment.description.isNullOrBlank()) {
+                                meta = meta.copy(description = enrichment.description)
                             }
-                            if (meta == item.meta) return@withPermit
-                            byId[item.meta.id] = item.copy(meta = meta)
-                            // Persisti l'artwork per i riavvii: la prossima
-                            // sessione dipinge la riga senza rete.
+                            if (settings.useBasicInfo) {
+                                meta = meta.copy(
+                                    genres = if (enrichment.genres.isNotEmpty()) {
+                                        enrichment.genres
+                                    } else {
+                                        meta.genres
+                                    }
+                                )
+                            }
+                            if (settings.useDetails) {
+                                meta = meta.copy(
+                                    status = enrichment.status ?: meta.status,
+                                    runtime = enrichment.runtimeMinutes?.toString() ?: meta.runtime
+                                )
+                            }
+                            if (meta.language.isNullOrBlank() && !enrichment.language.isNullOrBlank()) {
+                                meta = meta.copy(language = enrichment.language)
+                            }
+                            // Persisti artwork e dettagli per i riavvii: la
+                            // prossima sessione dipinge la riga senza rete.
+                            // descriptionLanguage registra la lingua TMDB e
+                            // description resta null se TMDB non ha overview,
+                            // così non salviamo mai l'inglese di Trakt come
+                            // se fosse già tradotto.
+                            val cachedBefore = latestReleaseArtworkCache.get(item.meta.id)
+                            val descriptionToStore = enrichment.description
+                                ?: cachedBefore?.description?.takeIf { it.isNotBlank() }
+                            val descriptionLanguageToStore = if (enrichment.description != null) {
+                                settings.language
+                            } else {
+                                cachedBefore?.descriptionLanguage
+                            }
                             latestReleaseArtworkCache.put(
                                 item.meta.id,
                                 LatestReleaseArtworkDiskCache.Entry(
                                     logo = meta.logo,
                                     poster = meta.poster,
                                     background = meta.background,
-                                    description = meta.description,
+                                    description = descriptionToStore,
+                                    descriptionLanguage = descriptionLanguageToStore,
+                                    status = meta.status,
+                                    genres = meta.genres,
+                                    runtime = meta.runtime,
+                                    language = meta.language,
+                                    detailsApplied = settings.useDetails,
                                     fetchedAtMs = System.currentTimeMillis()
                                 )
                             )
+                            if (meta == item.meta) return@withPermit
+                            byId[item.meta.id] = item.copy(meta = meta)
                             // Publish incrementale: la riga cresce man mano che
                             // ogni logo arriva; l'uguaglianza del publish è un
                             // no-op se il filtro a logo non cambia la lista.

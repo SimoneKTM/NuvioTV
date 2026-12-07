@@ -43,10 +43,12 @@ internal val MODERN_ROW_HEADER_FOCUS_INSET = 64.dp
 // card o backdrop: il blocco è ancorato in basso, quindi questo extra sul
 // padding inferiore lo sposta verso l'alto della stessa misura.
 internal val MODERN_HERO_TEXT_LIFT = 48.dp
-// L'hero scende leggermente dietro l'inizio della prima riga, poi lascia
-// spazio al nero dell'app: l'estensione è limitata per non coprire i numeri
-// grandi della classifica.
-internal val MODERN_HERO_BACKDROP_EXTRA_HEIGHT = 72.dp
+// L'hero scende appena dietro l'inizio della prima riga, poi lascia
+// spazio al nero dell'app. Era 72dp nel giro 8 (copriva mezza riga di
+// poster) e 32dp nel giro 9: 48dp allunga ancora l'immagine in verticale
+// restando sopra il titolo della prima riga; il gradiente finale fa la
+// separazione.
+internal val MODERN_HERO_BACKDROP_EXTRA_HEIGHT = 48.dp
 internal fun modernHeroBackdropHeight(
     screenHeight: Dp,
     rowsViewportHeight: Dp,
