@@ -89,10 +89,8 @@ import com.nuvio.tv.domain.model.CalendarSection
 import com.nuvio.tv.domain.model.MetaPreview
 import com.nuvio.tv.ui.components.GlassPanel
 import com.nuvio.tv.ui.components.LoadingIndicator
-import com.nuvio.tv.ui.components.TOP_BAR_BAND_HEIGHT
 import com.nuvio.tv.ui.screens.detail.requestFocusAfterFrames
 import com.nuvio.tv.ui.screens.home.HeroBackdropState
-import com.nuvio.tv.ui.screens.home.MODERN_ROW_HEADER_FOCUS_INSET
 import com.nuvio.tv.ui.theme.NuvioTheme
 import com.nuvio.tv.ui.util.localizedContentType
 import com.nuvio.tv.ui.util.localizedGenreLabel
@@ -292,27 +290,6 @@ fun CalendarHomeScreen(
                     lifecycleOwner.lifecycle.addObserver(observer)
                     onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
                 }
-                val defaultBringIntoViewSpec = LocalBringIntoViewSpec.current
-                // Stesso spec verticale della Home/Anime: il focus resta agganciato
-                // sotto la banda della barra e il poster in testa non si ferma mai
-                // tagliato a metà quando si risale con SU.
-                val verticalRowBringIntoViewSpec = remember(density, defaultBringIntoViewSpec, rowsListState) {
-                    val topInsetPx = with(density) {
-                        (TOP_BAR_BAND_HEIGHT + MODERN_ROW_HEADER_FOCUS_INSET).toPx()
-                    }
-                    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
-                    object : BringIntoViewSpec {
-                        override val scrollAnimationSpec: AnimationSpec<Float> = defaultBringIntoViewSpec.scrollAnimationSpec
-                        override fun calculateScrollDistance(offset: Float, size: Float, containerSize: Float): Float {
-                            val currentLeadingEdge = offset
-                            if (abs(currentLeadingEdge - topInsetPx) < 1f) return 0f
-                            val distance = currentLeadingEdge - topInsetPx
-                            if (distance < 0f && !rowsListState.canScrollBackward) return 0f
-                            return distance
-                        }
-                    }
-                }
-                CompositionLocalProvider(LocalBringIntoViewSpec provides verticalRowBringIntoViewSpec) {
                 LazyColumn(
                     state = rowsListState,
                     modifier = Modifier
@@ -358,7 +335,6 @@ fun CalendarHomeScreen(
                             }
                         )
                     }
-                }
                 }
             }
         }
