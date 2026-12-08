@@ -144,16 +144,17 @@ fun CalendarHomeScreen(
         while (uiState.sections.isEmpty() && !uiState.hasLoaded) delay(100)
         if (uiState.sections.isEmpty()) return@LaunchedEffect
         delay(50)
-        // Primo punto della pagina = primo poster della prima sezione (come
-        // sulla Home moderna, che atterra sulla prima card di Continua a
-        // guardare). Prima la richiesta puntava a firstCardFocusRequester,
-        // che in questa branch è agganciato solo all'hero: il focus partiva
-        // dall'area hero con il bordo che bordava mezza schermata.
+        // All'ingresso il focus parte dalla hero grande, in cima alla pagina;
+        // GIÙ porta poi al primo poster della prima riga. Se la hero non è
+        // ancora agganciabile si ripiega sulla prima card per non lasciare la
+        // schermata senza focus.
         val requested = runCatching {
-            firstSectionPosterFocusRequester.requestFocusAfterFrames(2)
+            firstCardFocusRequester.requestFocusAfterFrames(2)
         }.getOrDefault(false)
         if (!requested) {
-            runCatching { firstCardFocusRequester.requestFocusAfterFrames(2) }
+            runCatching {
+                firstSectionPosterFocusRequester.requestFocusAfterFrames(2)
+            }
         }
         initialFocusApplied = true
     }
