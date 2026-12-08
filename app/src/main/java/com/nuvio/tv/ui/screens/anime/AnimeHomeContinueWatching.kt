@@ -98,6 +98,105 @@ internal fun AnimeHomeViewModel.observeAnimeContinueWatching() {
     }
 }
 
+/**
+ * Mostra subito "Continua a guardare" dalla cache disco, come fa la Home:
+ * senza questo la riga Anime compariva solo dopo debounce (500 ms) + lettura
+ * cache + enrichment, mentre la Home era gia' piena. La pipeline live
+ * sostituisce questi item appena pronta; se ha gia' pubblicato qualcosa, il
+ * bootstrap non tocca lo stato.
+ */
+internal fun AnimeHomeViewModel.bootstrapAnimeContinueWatchingFromCache() {
+    viewModelScope.launch(Dispatchers.IO) {
+        val cachedInProgress = runCatching { animeCwEnrichmentCache.getInProgressSnapshot() }
+            .getOrDefault(emptyList())
+        val cachedNextUp = runCatching { animeCwEnrichmentCache.getNextUpSnapshot() }
+            .getOrDefault(emptyList())
+        if (cachedInProgress.isEmpty() && cachedNextUp.isEmpty()) return@launch
+
+        val dismissedNextUp = runCatching { layoutPreferenceDataStore.dismissedNextUpKeys.first() }
+            .getOrDefault(emptySet())
+        val inProgressItems = cachedInProgress
+            .filter { !watchProgressRepository.isDroppedShow(it.contentId) }
+            .map { cached ->
+                ContinueWatchingItem.InProgress(
+                    progress = WatchProgress(
+                        contentId = cached.contentId,
+                        contentType = cached.contentType,
+                        name = cached.name,
+                        poster = cached.poster,
+                        backdrop = cached.backdrop,
+                        logo = cached.logo,
+                        videoId = cached.videoId,
+                        season = cached.season,
+                        episode = cached.episode,
+                        episodeTitle = cached.episodeTitle,
+                        position = cached.position,
+                        duration = cached.duration,
+                        lastWatched = cached.lastWatched,
+                        addonBaseUrl = cached.addonBaseUrl,
+                        progressPercent = cached.progressPercent
+                    ),
+                    episodeThumbnail = cached.episodeThumbnail,
+                    episodeDescription = cached.episodeDescription,
+                    episodeImdbRating = cached.episodeImdbRating,
+                    genres = cached.genres,
+                    releaseInfo = cached.releaseInfo,
+                    contentLanguage = cached.contentLanguage
+                )
+            }
+        val nextUpItems = cachedNextUp
+            .filter { !watchProgressRepository.isDroppedShow(it.contentId) }
+            .filter { nextUpDismissKey(it.contentId, it.seedSeason, it.seedEpisode) !in dismissedNextUp }
+            .map { cached ->
+                ContinueWatchingItem.NextUp(
+                    info = NextUpInfo(
+                        contentId = cached.contentId,
+                        contentType = cached.contentType,
+                        name = cached.name,
+                        poster = cached.poster,
+                        backdrop = cached.backdrop,
+                        logo = cached.logo,
+                        videoId = cached.videoId,
+                        season = cached.season,
+                        episode = cached.episode,
+                        episodeTitle = cached.episodeTitle,
+                        episodeDescription = cached.episodeDescription,
+                        thumbnail = cached.thumbnail,
+                        released = cached.released,
+                        hasAired = cached.hasAired,
+                        airDateLabel = cached.airDateLabel,
+                        lastWatched = cached.lastWatched,
+                        imdbRating = cached.imdbRating,
+                        genres = cached.genres,
+                        releaseInfo = cached.releaseInfo,
+                        sortTimestamp = cached.sortTimestamp,
+                        releaseTimestamp = cached.releaseTimestamp,
+                        isReleaseAlert = cached.isReleaseAlert,
+                        isNewSeasonRelease = cached.isNewSeasonRelease,
+                        seedSeason = cached.seedSeason,
+                        seedEpisode = cached.seedEpisode,
+                        contentLanguage = cached.contentLanguage,
+                        addonBaseUrl = cached.addonBaseUrl
+                    )
+                )
+            }
+        val sortMode = runCatching { layoutPreferenceDataStore.continueWatchingSortMode.first() }
+            .getOrDefault(ContinueWatchingSortMode.DEFAULT)
+        val items = mergeContinueWatchingItems(
+            inProgressItems = inProgressItems,
+            nextUpItems = nextUpItems,
+            mode = sortMode
+        )
+        if (items.isEmpty()) return@launch
+        val (mainItems, upcomingOnly) = splitUpcomingItems(items, sortMode)
+        if (_uiState.value.continueWatchingItems.isEmpty() &&
+            _uiState.value.upcomingItems.isEmpty()
+        ) {
+            publishAnimeCwItems(mainItems, upcomingOnly)
+        }
+    }
+}
+
 private suspend fun AnimeHomeViewModel.buildAnimeContinueWatching(snapshot: AnimeCwSnapshot) {
     val recentItems = snapshot.items
         .asSequence()

@@ -168,6 +168,7 @@ class AnimeHomeViewModel @Inject constructor(
         observeLayoutPreferences()
         observeAnimeAddons()
         observeAnimeContinueWatching()
+        bootstrapAnimeContinueWatchingFromCache()
         observeAnimeEnrichmentSettings()
         observeCwCacheCleared()
     }
