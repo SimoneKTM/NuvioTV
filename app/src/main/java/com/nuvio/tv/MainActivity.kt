@@ -2308,7 +2308,12 @@ private fun ModernSidebarScaffold(
             // La barra compare solo quando la schermata di sezione è davvero
             // composta: altrimenti commuta subito mentre la schermata vecchia
             // è ancora visibile e si vedono due barre sovrapposte (issue #11).
-            currentRoute == SectionRouteProbeState.composedRoute &&
+            // Eccezione: cambio diretto tra due sezioni (Anime -> Dazn). Lì la
+            // barra è già a schermo e deve restare al suo posto come il rail;
+            // smontarla per la transizione lasciava un buco nero in alto per
+            // tutta la dissolvenza (il rail, non filtrato, restava visibile).
+            (currentRoute == SectionRouteProbeState.composedRoute ||
+                previousChromeRoute in sectionRoutes) &&
             // E non prima che la transizione di ritorno sia finita: sopra il
             // nero comparirebbe da sola, prima del contenuto.
             !chromeRevealPending &&
