@@ -173,6 +173,7 @@ import com.nuvio.tv.domain.model.SettingsUiStyle
 import com.nuvio.tv.domain.deeplink.AppDeepLink
 import com.nuvio.tv.domain.repository.AddonRepository
 import com.nuvio.tv.ui.components.NuvioScrollDefaults
+import com.nuvio.tv.ui.components.LoadingIndicator
 import com.nuvio.tv.ui.components.LocalCardDepthStyle
 import com.nuvio.tv.ui.components.ProfileAvatarCircle
 import com.nuvio.tv.ui.components.NuvioSectionTopBar
@@ -1723,6 +1724,41 @@ private fun ModernSidebarScaffold(
     onExitApp: () -> Unit
 ) {
     val showSidebar = currentRoute in rootRoutes
+    // Rail e barra sezioni vivono fuori dal NavHost e non prendono parte alla
+    // dissolvenza "a nero" delle pagine (pageOut + pageIn). Al ritorno da una
+    // schermata che le nasconde (Addon, dettaglio, player, impostazioni
+    // interne) comparivano subito sopra il nero, prima del contenuto.
+    // Qui le tratteniamo per l'intera transizione e mostriamo un mini
+    // caricamento: barre e pagina arrivano insieme.
+    var previousChromeRoute by remember { mutableStateOf<String?>(null) }
+    // Calcolato durante la composizione (non in un effetto): al primo frame
+    // della nuova rotta il rail non deve nemmeno iniziare a scivolare dentro.
+    val returningToRootFromHiddenChrome = remember(currentRoute) {
+        val previous = previousChromeRoute
+        currentRoute != null &&
+            currentRoute in rootRoutes &&
+            previous != null &&
+            previous !in rootRoutes
+    }
+    var chromeRevealPending by remember(currentRoute) {
+        mutableStateOf(returningToRootFromHiddenChrome)
+    }
+    var chromeLoaderVisible by remember(currentRoute) { mutableStateOf(false) }
+    LaunchedEffect(currentRoute) {
+        previousChromeRoute = currentRoute
+        if (!returningToRootFromHiddenChrome) {
+            chromeLoaderVisible = false
+            chromeRevealPending = false
+            return@LaunchedEffect
+        }
+        // 0..pageOut: la vecchia pagina sta ancora sfumando, niente caricamento.
+        delay(NuvioMotion.tokens.durations.pageOut.toLong())
+        // Da qui lo schermo e' nero: mini-caricamento finche' la pagina entra.
+        chromeLoaderVisible = true
+        delay(NuvioMotion.tokens.durations.pageIn.toLong() + 32L)
+        chromeRevealPending = false
+        chromeLoaderVisible = false
+    }
     val sidebarTokens = NuvioComponents.tokens.sidebar
     val collapsedSidebarWidth = if (sidebarCollapsed) NuvioTheme.spacing.none else sidebarTokens.collapsedWidth
     val openSidebarWidth = sidebarTokens.expandedWidth
@@ -1923,6 +1959,9 @@ private fun ModernSidebarScaffold(
     }
 
     BackHandler(enabled = currentRoute in rootRoutes && !isSidebarExpanded && !sidebarCollapsePending) {
+        // Durante la transizione di ritorno le barre non sono ancora visibili:
+        // BACK non deve agganciare un rail assente ne' chiedere l'uscita.
+        if (chromeRevealPending) return@BackHandler
         // Rail stile Prime: nessun pannello con le etichette. Il primo BACK
         // porta il focus sul rail; se è già lì parte la conferma d'uscita e
         // solo un secondo BACK (entro EXIT_CONFIRM_WINDOW_MS) esce.
@@ -2238,7 +2277,7 @@ private fun ModernSidebarScaffold(
                 // rail è davvero disponibile (root con sidebar visibile).
                 // Fuori dalle root (dettaglio, folder, player) il valore è
                 // null e SINISTRA resta dentro la riga.
-                LocalFocusPrimeRail provides if (showSidebar && !isSidebarExpanded) {
+                LocalFocusPrimeRail provides if (showSidebar && !chromeRevealPending && !isSidebarExpanded) {
                     focusPrimeRail
                 } else {
                     null
@@ -2252,6 +2291,15 @@ private fun ModernSidebarScaffold(
             }
         }
 
+        // Mini-caricamento durante il nero del ritorno (le barre sono ancora
+        // nascoste): segnala che la pagina sta entrando, senza anticipare
+        // rail e barra sezioni.
+        if (chromeLoaderVisible) {
+            LoadingIndicator(
+                modifier = Modifier.align(Alignment.Center)
+            )
+        }
+
         // La barra sezioni vive sulle sezioni (Home, Anime, Extra, Calendario);
         // nelle schermate strumentali (Ricerca, Scopri, Libreria, Live TV,
         // Impostazioni...) sparisce per non sovrapporsi ai contenuti.
@@ -2261,6 +2309,9 @@ private fun ModernSidebarScaffold(
             // composta: altrimenti commuta subito mentre la schermata vecchia
             // è ancora visibile e si vedono due barre sovrapposte (issue #11).
             currentRoute == SectionRouteProbeState.composedRoute &&
+            // E non prima che la transizione di ritorno sia finita: sopra il
+            // nero comparirebbe da sola, prima del contenuto.
+            !chromeRevealPending &&
             topBarTabs.isNotEmpty()
         ) {
             NuvioSectionTopBar(
@@ -2312,7 +2363,7 @@ private fun ModernSidebarScaffold(
             )
         }
 
-        if (showSidebar && (sidebarVisible || sidebarWidth > NuvioTheme.spacing.none)) {
+        if (showSidebar && !chromeRevealPending && (sidebarVisible || sidebarWidth > NuvioTheme.spacing.none)) {
             val panelShape = RoundedCornerShape(sidebarTokens.panelRadius)
             val showExpandedPanel = isSidebarExpanded || sidebarShowExpandedPanel
 
