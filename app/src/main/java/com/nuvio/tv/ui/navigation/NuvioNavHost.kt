@@ -88,6 +88,22 @@ internal object SectionRouteProbeState {
 }
 
 /**
+ * Intento d'ingresso per una sezione raggiunta da un'altra schermata (tab,
+ * rail o "vedi tutti"): la destinazione lo consuma in composizione. Oggi lo
+ * usa il Calendario, che altrimenti ripristinerebbe l'ultimo poster visitato
+ * invece di partire dalla hero.
+ */
+internal object SectionEntryIntent {
+    private val startFromHeroRoutes = mutableSetOf<String>()
+
+    fun requestStartFromHero(route: String) {
+        startFromHeroRoutes.add(route)
+    }
+
+    fun consumeStartFromHero(route: String): Boolean = startFromHeroRoutes.remove(route)
+}
+
+/**
  * Da dichiarare come prima cosa dentro la destination di una schermata di
  * sezione: segnala a [SectionRouteProbeState] che la schermata è entrata in
  * composizione (e smonta il segnale quando esce). Non disegna nulla.
@@ -153,6 +169,25 @@ private fun createContinueWatchingRoute(
     }
 }
 
+/**
+ * Cambio diretto tra sezioni (Home · Anime · Dazn · Calendario): la vecchia
+ * pagina sparisce subito (niente dissolvenza: la banda nera della barra alta
+ * già commutata la "taglierebbe" in cima) e la nuova entra dal nero. La banda
+ * della barra segue la stessa durata, così non taglia mai l'ultimo frame
+ * della sezione precedente.
+ */
+private const val SECTION_SWITCH_FADE_IN_MS = 120
+
+private val sectionSwitchRoutes = setOf(
+    Screen.Home.route,
+    Screen.Anime.route,
+    Screen.Extra.route,
+    Screen.Calendar.route
+)
+
+private fun isSectionSwitch(from: String, to: String): Boolean =
+    from != to && from in sectionSwitchRoutes && to in sectionSwitchRoutes
+
 @Composable
 fun NuvioNavHost(
     navController: NavHostController,
@@ -190,6 +225,10 @@ fun NuvioNavHost(
                 ?.toBooleanStrictOrNull() == true
             if (isStreamToPlayer(from, to) && isAutoPlayNav) {
                 EnterTransition.None
+            } else if (isSectionSwitch(from, to)) {
+                // Entra subito dal nero: nessuna pausa, solo una dissolvenza
+                // breve (la banda della barra fa lo stesso percorso).
+                fadeIn(animationSpec = tween(durationMillis = SECTION_SWITCH_FADE_IN_MS))
             } else {
                 fadeIn(
                     animationSpec = tween(
@@ -207,6 +246,11 @@ fun NuvioNavHost(
                 ?.toBooleanStrictOrNull() == true
             if (isStreamToPlayer(from, to) && isAutoPlayNav) {
                 ExitTransition.None
+            } else if (isSectionSwitch(from, to)) {
+                // Cambio sezione: niente dissolvenza della vecchia pagina (si
+                // vedrebbe la hero "tagliata" per un attimo). Si va subito a
+                // nero e la pausa e' gestita dal delay dell'enter.
+                ExitTransition.None
             } else {
                 fadeOut(animationSpec = tween(NuvioMotion.tokens.durations.pageOut))
             }
@@ -219,6 +263,8 @@ fun NuvioNavHost(
                 ?.toBooleanStrictOrNull() == true
             if (isPlayerToStream(from, to) && isAutoPlayNav) {
                 EnterTransition.None
+            } else if (isSectionSwitch(from, to)) {
+                fadeIn(animationSpec = tween(durationMillis = SECTION_SWITCH_FADE_IN_MS))
             } else {
                 fadeIn(
                     animationSpec = tween(
@@ -235,6 +281,10 @@ fun NuvioNavHost(
                 ?.getString("autoPlayNav")
                 ?.toBooleanStrictOrNull() == true
             if (isPlayerToStream(from, to) && isAutoPlayNav) {
+                ExitTransition.None
+            } else if (isSectionSwitch(from, to)) {
+                // Come sopra: nessuna uscita visibile, solo nero prima della
+                // nuova sezione.
                 ExitTransition.None
             } else {
                 fadeOut(animationSpec = tween(NuvioMotion.tokens.durations.pageOut))
@@ -297,6 +347,8 @@ fun NuvioNavHost(
                         if (addonId == LATEST_RELEASE_ADDON_ID) {
                             // "Latest Releases" is calendar-backed: show the
                             // full Calendar screen instead of an addon catalog.
+                            // Ingresso da un'altra schermata: parte dalla hero.
+                            SectionEntryIntent.requestStartFromHero(Screen.Calendar.route)
                             navController.navigate(Screen.Calendar.route)
                         } else {
                             navController.navigate(Screen.CatalogSeeAll.createRoute(catalogId, addonId, type))

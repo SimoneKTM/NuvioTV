@@ -86,6 +86,14 @@ internal fun NuvioSectionTopBar(
         targetValue = if (barHasFocus) 1f else 0.94f,
         label = "topBarAlpha"
     )
+    // La banda nera entra/esce in dissolvenza insieme alla pagina: se
+    // comparisse di colpo mentre l'ultimo frame della sezione precedente e'
+    // ancora a schermo, ne taglierebbe la hero (Anime -> Extra/Calendario).
+    val bandAlpha by animateFloatAsState(
+        targetValue = if (scrimOnHero) 0f else 1f,
+        animationSpec = tween(durationMillis = 120),
+        label = "topBarBandAlpha"
+    )
     Box(
         modifier = modifier.height(TOP_BAR_BAND_HEIGHT)
     ) {
@@ -98,21 +106,15 @@ internal fun NuvioSectionTopBar(
         Box(
             modifier = Modifier
                 .matchParentSize()
-                .then(
-                    if (scrimOnHero) {
-                        Modifier
-                    } else {
-                        Modifier.background(
-                            Brush.verticalGradient(
-                                colorStops = arrayOf(
-                                    0f to Color.Black,
-                                    0.88f to Color.Black,
-                                    0.97f to Color.Black.copy(alpha = 0.9f),
-                                    1f to Color.Transparent
-                                )
-                            )
+                .background(
+                    Brush.verticalGradient(
+                        colorStops = arrayOf(
+                            0f to Color.Black.copy(alpha = bandAlpha),
+                            0.88f to Color.Black.copy(alpha = bandAlpha),
+                            0.97f to Color.Black.copy(alpha = 0.9f * bandAlpha),
+                            1f to Color.Transparent
                         )
-                    }
+                    )
                 )
         )
         Row(

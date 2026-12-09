@@ -42,6 +42,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -90,6 +91,8 @@ import com.nuvio.tv.domain.model.CalendarSection
 import com.nuvio.tv.domain.model.MetaPreview
 import com.nuvio.tv.ui.components.GlassPanel
 import com.nuvio.tv.ui.components.LoadingIndicator
+import com.nuvio.tv.ui.navigation.Screen
+import com.nuvio.tv.ui.navigation.SectionEntryIntent
 import com.nuvio.tv.ui.screens.detail.requestFocusAfterFrames
 import com.nuvio.tv.ui.screens.home.HeroBackdropState
 import com.nuvio.tv.ui.theme.NuvioTheme
@@ -123,11 +126,24 @@ fun CalendarHomeScreen(
     BackHandler { onBackPress() }
 
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    // Vero se questa composizione nasce da un cambio sezione (tab, rail o
+    // "vedi tutti"): in quel caso la pagina deve partire dalla hero, non
+    // dall'ultimo poster ripristinato.
+    val startFromHeroOnEntry = remember {
+        SectionEntryIntent.consumeStartFromHero(Screen.Calendar.route)
+    }
     val firstCardFocusRequester = remember { FocusRequester() }
     // Primo poster della prima riga: target esplicito di GIÙ dall'hero (vedi
     // CalendarHeroSection) — senza il target, il focus search di Compose
     // aggancia la card più vicina al centro dell'hero, aka il 4°/5° poster.
     val firstSectionPosterFocusRequester = remember { FocusRequester() }
+    // Ingresso da un'altra sezione: il focus atterra sul primo poster (così
+    // il primo GIÙ funziona subito) e, appena agganciato, la lista torna in
+    // cima per lasciare la hero come primo elemento visibile.
+    var firstPosterFocusedOnEntry by remember { mutableStateOf(false) }
+    // Un tasto dell'utente ha la precedenza sull'allineamento d'ingresso:
+    // niente scroll di ripristino che possa "riprendere" la hero.
+    var entryAlignmentInterrupted by remember { mutableStateOf(false) }
 
     // Initial focus lands on the hero once per screen entry. This must NOT
     // live inside CalendarHeroSection: the hero is a LazyColumn item that
@@ -140,6 +156,9 @@ fun CalendarHomeScreen(
     // che nel frattempo è stata ripristinata.
     var initialFocusApplied by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(Unit) {
+        // L'ingresso da un'altra sezione del Calendario deve atterrare sul
+        // primo poster; il percorso normale conserva il focus iniziale sulla hero.
+        if (startFromHeroOnEntry) return@LaunchedEffect
         if (initialFocusApplied) return@LaunchedEffect
         while (uiState.sections.isEmpty() && !uiState.hasLoaded) delay(100)
         if (uiState.sections.isEmpty()) return@LaunchedEffect
@@ -170,6 +189,14 @@ fun CalendarHomeScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(NuvioTheme.colors.Background)
+            // Qualsiasi tasto dell'utente interrompe l'allineamento automatico
+            // dell'ingresso (l'evento non viene consumato).
+            .onPreviewKeyEvent { event ->
+                if (event.type == KeyEventType.KeyDown) {
+                    entryAlignmentInterrupted = true
+                }
+                false
+            }
     ) {
         when {
             showSpinner -> {
@@ -243,6 +270,40 @@ fun CalendarHomeScreen(
                 // Evita che il focus transitorio sull'hero durante il ritorno
                 // azzeri la sezione che stiamo per ripristinare.
                 var restoringFocus by remember { mutableStateOf(false) }
+                // Ingresso da un'altra sezione: il focus va sul primo poster
+                // (così il primo GIÙ è subito utile) e la lista viene riportata
+                // in cima appena il focus è agganciato, lasciando la hero come
+                // primo elemento visibile. Una sola richiesta, nessun loop che
+                // possa rubare i tasti: al primo tasto dell'utente si ferma.
+                suspend fun enterCalendarFromHero() {
+                    pendingRestoreSectionIndex = Int.MIN_VALUE
+                    focusedSectionIndex = -1
+                    firstPosterFocusedOnEntry = false
+                    entryAlignmentInterrupted = false
+                    initialFocusApplied = true
+                    runCatching { rowsListState.scrollToItem(0) }
+                    withFrameNanos { }
+                    // La prima riga è già composta con la hero a schermo.
+                    runCatching {
+                        firstSectionPosterFocusRequester.requestFocusAfterFrames(1)
+                    }
+                    repeat(90) {
+                        if (entryAlignmentInterrupted) return
+                        if (firstPosterFocusedOnEntry) {
+                            // Un frame al bring-into-view del focus, poi la
+                            // hero torna in cima senza muovere il focus.
+                            withFrameNanos { }
+                            withFrameNanos { }
+                            runCatching { rowsListState.scrollToItem(0) }
+                            return
+                        }
+                        delay(16)
+                    }
+                }
+                LaunchedEffect(startFromHeroOnEntry) {
+                    if (!startFromHeroOnEntry) return@LaunchedEffect
+                    enterCalendarFromHero()
+                }
                 // La barra alta viene armata solo quando SU arriva davvero in
                 // cima: le tab non devono mai essere agganciabili mentre il
                 // focus è su un poster.
@@ -266,6 +327,19 @@ fun CalendarHomeScreen(
                             }
 
                             Lifecycle.Event.ON_RESUME -> {
+                                // Ingresso da un'altra sezione (tab/rail/vedi
+                                // tutti): parte dalla hero, niente ripristino
+                                // del poster. Il secondo consume copre il caso
+                                // in cui la destination venga riusata senza
+                                // ricreare la composizione.
+                                if (startFromHeroOnEntry) {
+                                    pendingRestoreSectionIndex = Int.MIN_VALUE
+                                    return@LifecycleEventObserver
+                                }
+                                if (SectionEntryIntent.consumeStartFromHero(Screen.Calendar.route)) {
+                                    focusScope.launch { enterCalendarFromHero() }
+                                    return@LifecycleEventObserver
+                                }
                                 val targetIndex = pendingRestoreSectionIndex
                                 if (targetIndex == Int.MIN_VALUE) {
                                     return@LifecycleEventObserver
@@ -311,7 +385,6 @@ fun CalendarHomeScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .clipToBounds()
-                        .focusRequester(LocalContentFocusRequester.current)
                         .focusRestorer()
                         .dpadRepeatThrottle(scrollableState = rowsListState)
                         .rowsListUpRecovery(rowsListState)
@@ -348,6 +421,9 @@ fun CalendarHomeScreen(
                             },
                             onPosterIndexFocused = { sectionIndex, posterIndex ->
                                 focusedPosterIndexes[sectionIndex] = posterIndex
+                                if (sectionIndex == 0 && posterIndex == 0) {
+                                    firstPosterFocusedOnEntry = true
+                                }
                             },
                             rowState = sectionRowStates.getValue(section.label),
                             focusFirstSignal = verticalFocusSignal
@@ -963,6 +1039,11 @@ private fun CalendarSection(
                         )
                     },
                     focusRequester = cardRequester,
+                    contentFocusRequester = if (sectionIndex == 0 && index == 0) {
+                        LocalContentFocusRequester.current
+                    } else {
+                        null
+                    },
                     onFocused = {
                         focusedItemIndex = index
                         onPosterFocused(sectionIndex)
@@ -1000,6 +1081,7 @@ private fun CalendarPortraitCard(
     notInCatalog: Boolean = false,
     onClick: () -> Unit,
     focusRequester: FocusRequester? = null,
+    contentFocusRequester: FocusRequester? = null,
     onFocused: (() -> Unit)? = null
 ) {
     var isFocused by remember { mutableStateOf(false) }
@@ -1017,6 +1099,10 @@ private fun CalendarPortraitCard(
             .height(cardHeight)
             .then(
                 if (focusRequester != null) Modifier.focusRequester(focusRequester)
+                else Modifier
+            )
+            .then(
+                if (contentFocusRequester != null) Modifier.focusRequester(contentFocusRequester)
                 else Modifier
             )
             .onFocusChanged {

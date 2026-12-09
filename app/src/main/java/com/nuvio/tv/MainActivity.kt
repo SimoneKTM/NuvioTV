@@ -181,6 +181,7 @@ import com.nuvio.tv.ui.components.TopBarSectionTab
 import com.nuvio.tv.ui.screens.detail.requestFocusAfterFrames
 import com.nuvio.tv.ui.navigation.NuvioNavHost
 import com.nuvio.tv.ui.navigation.Screen
+import com.nuvio.tv.ui.navigation.SectionEntryIntent
 import com.nuvio.tv.ui.navigation.SectionRouteProbeState
 import com.nuvio.tv.ui.notifications.NewEpisodeNoticeHost
 import com.nuvio.tv.ui.notifications.NewEpisodeNoticeViewModel
@@ -2328,7 +2329,12 @@ private fun ModernSidebarScaffold(
                     sectionTopBarHasFocus = hasFocus
                     sectionTopBarArmed = hasFocus
                 },
-                scrimOnHero = currentRoute == Screen.Home.route || currentRoute == Screen.Anime.route,
+                // La banda deve seguire la pagina DAVVERO composta, non la
+                // rotta ottimistica aggiornata al click: tra il tap e
+                // l'elaborazione della navigazione la vecchia sezione e'
+                // ancora a schermo e la banda nera le taglierebbe la hero.
+                scrimOnHero = SectionRouteProbeState.composedRoute == Screen.Home.route ||
+                    SectionRouteProbeState.composedRoute == Screen.Anime.route,
                 onNavigate = { route ->
                     // Come nel pannello laterale: rotta ottimistica per l'highlight
                     // IMMEDIATO + navigazione Vera sul NavController, altrimenti la
@@ -2775,6 +2781,11 @@ private fun navigateToDrawerRoute(
             homeViewModel.requestScrollToTop()
         }
         return
+    }
+    if (targetRoute == Screen.Calendar.route) {
+        // Ingresso in Calendario da un'altra sezione: la pagina riparte dalla
+        // hero invece di ripristinare l'ultimo poster rimasto in memoria.
+        SectionEntryIntent.requestStartFromHero(targetRoute)
     }
     navController.navigate(targetRoute) {
         popUpTo(navController.graph.startDestinationId) {
