@@ -1,6 +1,9 @@
 package com.nuvio.tv.ui.screens.search
 
 import androidx.compose.runtime.Immutable
+import com.nuvio.tv.data.remote.mood.MoodChip
+import com.nuvio.tv.data.remote.mood.MoodFilters
+import com.nuvio.tv.data.remote.mood.MoodResult
 import com.nuvio.tv.domain.model.Addon
 import com.nuvio.tv.domain.model.CatalogRow
 import com.nuvio.tv.domain.model.DiscoverLocation
@@ -18,6 +21,8 @@ data class SearchUiState(
     val isSearching: Boolean = false,
     val error: String? = null,
     val catalogRows: List<CatalogRow> = emptyList(),
+    /** What the current query means, resolved through TMDB (A/B/C/D ranking). */
+    val searchIntent: SearchIntent? = null,
     val installedAddons: List<Addon> = emptyList(),
     val discoverLocation: DiscoverLocation = DiscoverLocation.IN_SEARCH,
     val discoverInitialized: Boolean = false,
@@ -37,7 +42,22 @@ data class SearchUiState(
     val posterCardHeightDp: Int = 189,
     val posterCardCornerRadiusDp: Int = 12,
     val recentSearches: List<String> = emptyList(),
-    val suggestions: List<String> = emptyList()
+    val suggestions: List<String> = emptyList(),
+
+    // ---- Ricerca Ispirazione (mood) ----
+    val moodFilters: MoodFilters = MoodFilters(),
+    val moodChips: List<MoodChip> = emptyList(),
+    val moodResults: List<MoodResult> = emptyList(),
+    val moodCandidateTitles: List<String> = emptyList(),
+    val moodLoading: Boolean = false,
+    val moodError: String? = null,
+    val moodHasSearched: Boolean = false,
+    val moodSemanticQuery: String = "",
+    val moodPartnerActive: Boolean = false,
+    val moodDiscovery: Float = 0f,
+    val moodFiltersPanelVisible: Boolean = false,
+    val moodFeedbackTitle: MoodResult? = null,
+    val moodNotice: String? = null
 )
 
 @Immutable

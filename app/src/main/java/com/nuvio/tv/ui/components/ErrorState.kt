@@ -13,6 +13,7 @@ import androidx.compose.material3.Text as CoreText
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -32,7 +33,8 @@ import com.nuvio.tv.R
 fun ErrorState(
     message: String,
     onRetry: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    retryFocusRequester: androidx.compose.ui.focus.FocusRequester? = null
 ) {
     val displayMessage = buildErrorStatePresentation(
         message = message,
@@ -53,6 +55,11 @@ fun ErrorState(
         Spacer(modifier = Modifier.height(NuvioTheme.spacing.lg))
         Button(
             onClick = onRetry,
+            modifier = if (retryFocusRequester != null) {
+                Modifier.focusRequester(retryFocusRequester)
+            } else {
+                Modifier
+            },
             colors = ButtonDefaults.colors(
                 containerColor = NuvioTheme.colors.BackgroundCard,
                 contentColor = NuvioTheme.colors.TextPrimary,

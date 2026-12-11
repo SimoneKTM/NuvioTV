@@ -255,6 +255,14 @@ class AuthManager @Inject constructor(
         }
 
     /**
+     * Access token for direct Supabase Edge Function calls.
+     * The SDK refreshes the session in the background; callers retry once when a
+     * 401 says the token was still stale.
+     */
+    suspend fun getAccessTokenOrNull(): String? =
+        auth.currentSessionOrNull()?.accessToken?.takeIf { it.isNotBlank() }
+
+    /**
      * Returns the effective user ID for data operations.
      * For sync-linked devices, this returns the sync owner's user ID.
      * For direct users, returns their own user ID.

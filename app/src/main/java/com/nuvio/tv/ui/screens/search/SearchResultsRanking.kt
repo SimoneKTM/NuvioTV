@@ -64,43 +64,11 @@ internal fun searchReleaseYear(item: MetaPreview): Int? {
 }
 
 /**
- * Intent ladder for the query "berlino" (or "berlin"), lower = earlier:
- * the two titles the user means by year — "Berlino e i gioielli di Parigi"
- * (2023) first, "Berlino e la Dama con l'ermellino" (2026) second — then the
- * Casa de Papel / "Berlin" franchise, then (4) every other title merely set
- * in Berlin. Queries that aren't a Berlin intent return 4 for all items.
- *
- * The literals are normalized here because [searchNormalizeText] strips
- * punctuation: "l'ermellino" becomes "l ermellino" in both catalog titles
- * and these keys.
+ * Intent ladder for a resolved query, lower = earlier: the titles the user
+ * means (A), the same universe/franchise (B), other textual matches (C) and
+ * weak matches (D). The old hardcoded "berlino" ladder is gone: the groups now
+ * come from [SearchIntent], resolved through TMDB for any query.
  */
-private val BERLIN_JEWELS_TITLE = searchNormalizeTitle("Berlino e i gioielli di Parigi")
-private val BERLIN_DAMA_TITLE = searchNormalizeTitle("Berlino e la Dama con l'ermellino")
-
-private fun berlinIntentGroup(query: String, item: MetaPreview): Int {
-    val normalizedQuery = searchNormalizeTitle(query)
-    if (normalizedQuery != "berlino" && normalizedQuery != "berlin") return 4
-    val title = searchNormalizeTitle(item.name)
-    // Unknown year still counts: the catalog may omit it for the right show.
-    val is2023BerlinSeries = title == "berlin" &&
-        item.type == com.nuvio.tv.domain.model.ContentType.SERIES &&
-        searchReleaseYear(item)?.let { it != 2023 } != true
-    return when {
-        title == BERLIN_JEWELS_TITLE -> 1
-        title == BERLIN_DAMA_TITLE -> 2
-        title.contains("casa di carta") || title.contains("casa de papel") -> 3
-        title.contains("da tokyo a berlino") || title.contains("de tokio a berlin") -> 3
-        // The 2023 Casa de Papel spin-off is listed as "Berlin" in many
-        // catalogs while Italian queries use "Berlino".
-        is2023BerlinSeries -> 3
-        else -> 4
-    }
-}
-
-/** Pre-groups for the popularity sort, lower = earlier. See [berlinIntentGroup]. */
-private fun searchIntentGroup(query: String, item: MetaPreview): Int =
-    if (searchMatchQuality(query, item.name) == 0) 0 else berlinIntentGroup(query, item)
-
 private val SEASON_NUMBER_REGEX = Regex(
     """\s(?:season|stagione|series|s|volume|vol|part(?:e)?)\s*[-]?\s*(\d{1,3})(?:\s*[(\[]?(?:19|20)\d{2}[)\]]?)?\s*$""",
     RegexOption.IGNORE_CASE
@@ -169,7 +137,6 @@ internal fun searchResultsComparator(
         compareValuesBy(
             left,
             right,
-            { searchIntentGroup(query, it) },
             { searchMatchQuality(query, it.name) },
             { if (requiredSeason == null || searchSeasonNumber(it) == requiredSeason) 0 else 1 },
             { familyRankByTitle[searchNormalizeTitle(it.name)] ?: 0 },
@@ -317,59 +284,65 @@ internal fun searchReleaseStamp(item: MetaPreview): Long? {
 }
 
 /**
- * Popularity proxy for the POPULARITY sort, in the order Netflix uses:
+ * Popularity proxy for the POPULARITY sort:
  *
- *  1. Intent ladder first ([searchIntentGroup]): an exact title hit, then
- *     the Berlin intent for "berlino"/"berlin" queries — the two "Berlino e …"
- *     titles by year, then the Casa de Papel / "Berlin" franchise — so the
- *     shows the user means beat every older title that merely contains the
- *     word.
- *  2. Match quality inside the default group, using the full ladder as its
- *     own bucket: exact (0) → title prefix (1) → word prefix (2) → contains
- *     (3) → all tokens (4) → no match (5). A strong match with few votes
- *     beats a weak match with millions, because the user typed the former.
- *  3. Fame: vote count first (the real "how famous is this?" signal), then
- *     IMDb rating; unvoted/unrated items sink to the tail of their group.
+ *  1. When an intent was resolved, its groups come first: A (the titles the
+ *     user means), B (same universe/franchise, even without the typed word),
+ *     C (other strong textual matches), D (weak matches). Inside A/B the
+ *     resolver's order decides, so a famous franchise can outrank an obscure
+ *     namesake without any hardcoded title.
+ *  2. Inside C/D: match quality first (exact → prefix → word prefix → contains
+ *     → all tokens → no match), then real fame (TMDB votes when known).
+ *  3. Without an intent (TMDB unavailable) the previous textual ranking still
+ *     applies: match quality, then votes, then rating.
  */
-internal fun searchPopularityComparator(query: String = ""): Comparator<MetaPreview> =
-    compareBy<MetaPreview> { searchIntentGroup(query, it) }
-        .thenBy {
-            // Inside the Berlin ladder fame decides (the franchise titles are
-            // ordered by votes); the default group keeps quality-first ranking.
-            if (searchIntentGroup(query, it) == 4) {
-                searchMatchQuality(query, it.name)
-            } else {
-                0
+internal fun searchPopularityComparator(
+    query: String = "",
+    intent: SearchIntent? = null
+): Comparator<MetaPreview> =
+    if (intent != null && intent.isResolved) {
+        compareBy<MetaPreview> { intent.groupOf(it) }
+            .thenBy { intent.intentOrderOf(it) }
+            .thenBy {
+                if (intent.groupOf(it) >= SEARCH_GROUP_TEXT) {
+                    searchMatchQuality(query, it.name)
+                } else {
+                    0
+                }
             }
-        }
-        .thenByDescending { it.voteCount ?: -1 }
-        .thenByDescending { it.imdbRating ?: Float.NEGATIVE_INFINITY }
+            .thenByDescending { intent.fameOf(it) }
+            .thenByDescending { it.imdbRating ?: Float.NEGATIVE_INFINITY }
+    } else {
+        compareBy<MetaPreview> { searchMatchQuality(query, it.name) }
+            .thenByDescending { it.voteCount ?: -1 }
+            .thenByDescending { it.imdbRating ?: Float.NEGATIVE_INFINITY }
+    }
 
 /**
  * Re-orders already-ranked results for the selected mode. POPULARITY follows
- * the Netflix-style order of [searchPopularityComparator] (intent ladder →
- * match quality → fame); RELEASE and RATING are stable sorts, so items
- * without a date/rating keep their relevance order at the tail. Every sort
- * is stable, so equally popular items stay in the relevance order computed
- * by [rankSearchResults].
+ * the intent order of [searchPopularityComparator]; RELEASE and RATING are
+ * rigid descending sorts that ignore relevance (as requested), and every sort
+ * is stable so ties keep the relevance order computed by [rankSearchResults].
  */
 internal fun orderSearchResults(
     mode: SearchSortMode,
     items: List<MetaPreview>,
-    query: String = ""
+    query: String = "",
+    intent: SearchIntent? = null
 ): List<MetaPreview> =
     when (mode) {
-        SearchSortMode.POPULARITY -> items.sortedWith(searchPopularityComparator(query))
+        SearchSortMode.POPULARITY ->
+            items.sortedWith(searchPopularityComparator(query, intent))
         SearchSortMode.RELEASE ->
             items.sortedWith(
-                compareBy<MetaPreview> { searchIntentGroup(query, it) }
-                    .thenBy { searchMatchQuality(query, it.name) }
-                    .thenByDescending { searchReleaseStamp(it) ?: Long.MIN_VALUE }
+                compareByDescending<MetaPreview> {
+                    searchReleaseStamp(it) ?: Long.MIN_VALUE
+                }
             )
         SearchSortMode.RATING ->
             items.sortedWith(
-                compareBy<MetaPreview> { searchIntentGroup(query, it) }
-                    .thenBy { searchMatchQuality(query, it.name) }
-                    .thenByDescending { it.imdbRating ?: Float.NEGATIVE_INFINITY }
+                compareByDescending<MetaPreview> {
+                    it.imdbRating ?: Float.NEGATIVE_INFINITY
+                }
             )
     }

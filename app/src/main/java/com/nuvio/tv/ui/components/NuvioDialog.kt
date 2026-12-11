@@ -43,6 +43,7 @@ fun NuvioDialog(
     onDismiss: () -> Unit,
     title: String,
     subtitle: String? = null,
+    header: (@Composable () -> Unit)? = null,
     width: Dp = 520.dp,
     titleTextAlign: TextAlign = TextAlign.Start,
     suppressFirstKeyUp: Boolean = true,
@@ -100,24 +101,28 @@ fun NuvioDialog(
                     .padding(contentPadding),
                 verticalArrangement = Arrangement.spacedBy(contentSpacing)
             ) {
-                if (title.isNotBlank()) {
-                    Text(
-                        text = title,
-                        style = MaterialTheme.typography.titleLarge,
-                        color = NuvioTheme.colors.TextPrimary,
-                        modifier = Modifier.fillMaxWidth(),
-                        textAlign = titleTextAlign,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+                if (header != null) {
+                    header()
+                } else {
+                    if (title.isNotBlank()) {
+                        Text(
+                            text = title,
+                            style = MaterialTheme.typography.titleLarge,
+                            color = NuvioTheme.colors.TextPrimary,
+                            modifier = Modifier.fillMaxWidth(),
+                            textAlign = titleTextAlign,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
 
-                if (subtitle != null) {
-                    Text(
-                        text = subtitle,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = NuvioTheme.colors.TextSecondary
-                    )
+                    if (subtitle != null) {
+                        Text(
+                            text = subtitle,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = NuvioTheme.colors.TextSecondary
+                        )
+                    }
                 }
 
                 content()

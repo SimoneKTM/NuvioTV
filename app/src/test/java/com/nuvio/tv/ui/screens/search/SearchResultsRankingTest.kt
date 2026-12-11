@@ -227,64 +227,105 @@ class SearchResultsRankingTest {
     }
 
     @Test
-    fun `popularity sort puts the intended series alias above older titles with the word`() {
-        // L'utente che digita "berlino" vuole la serie "Berlin" (2023): i titoli
-        // vecchi che contengono la parola italiana restano sotto, anche con più voti.
-        val alias = preview(id = "alias", name = "Berlin", year = 2023, rating = 7.5f, votes = 500)
-        val oldHit = preview(id = "old", name = "Duello a Berlino", year = 1943, rating = 6.5f, votes = 20000)
-        val otherOld = preview(id = "other", name = "Inferno su Berlino", year = 1960, rating = 6f, votes = 15000)
-        val ranked = rankSearchResults("berlino", listOf(oldHit, otherOld, alias))
-        assertEquals(
-            listOf("alias", "old", "other"),
-            orderSearchResults(SearchSortMode.POPULARITY, ranked, "berlino").map { it.id }
+    fun `intent alias resolves the 2023 Berlin series and not the 1999 namesake`() {
+        val intent = intent(
+            query = "berlino",
+            primary = listOf(
+                intentTitle(
+                    name = "Berlino e i gioielli di Parigi",
+                    votes = 739,
+                    year = 2023,
+                    aliases = listOf("Berlin")
+                )
+            ),
+            related = listOf(intentTitle(name = "La casa di carta", votes = 19_858, year = 2017))
         )
+        val alias2023 = preview(id = "alias-2023", name = "Berlin", year = 2023, votes = null)
+        val namesake1999 = preview(id = "namesake-1999", name = "Berlin", year = 1999, votes = 30_000)
+        val casa = preview(id = "casa", name = "La casa di carta", year = 2017)
+        val ordered = orderSearchResults(
+            SearchSortMode.POPULARITY,
+            listOf(namesake1999, casa, alias2023),
+            "berlino",
+            intent
+        ).map { it.id }
+        assertEquals(listOf("alias-2023", "casa", "namesake-1999"), ordered)
     }
 
     @Test
-    fun `popularity sort keeps an exact title match ahead of a famous partial match`() {
-        // L'utente che cerca "berlino" deve vedere "Berlino" in cima: la fama
-        // del titolo parziale non deve seppellire la corrispondenza esatta.
-        val exactButObscure = preview(id = "exact", name = "Berlino", rating = 5.5f, votes = 3)
-        val famousPartial = preview(
-            id = "famous",
-            name = "La casa di carta: De Tokio a Berlin",
-            rating = 8.3f,
-            votes = 9000
+    fun `intent groups order primary then franchise then textual matches`() {
+        val intent = intent(
+            query = "berlino",
+            primary = listOf(
+                intentTitle(name = "Berlino e i gioielli di Parigi", votes = 739, year = 2023),
+                intentTitle(name = "Berlino e la Dama con l'ermellino", votes = 255, year = 2026)
+            ),
+            related = listOf(intentTitle(name = "La casa di carta", votes = 19_858, year = 2017)),
+            fameByTitle = mapOf("il cielo sopra berlino" to 1_575)
         )
-        val ranked = rankSearchResults("berlino", listOf(exactButObscure, famousPartial))
-        assertEquals(
-            listOf("exact", "famous"),
-            orderSearchResults(SearchSortMode.POPULARITY, ranked, "berlino").map { it.id }
-        )
+        val jewels = preview(id = "jewels", name = "Berlino e i gioielli di Parigi", year = 2023)
+        val dama = preview(id = "dama", name = "Berlino e la Dama con l'ermellino", year = 2026)
+        val casa = preview(id = "casa", name = "La casa di carta", year = 2017)
+        val old = preview(id = "old", name = "Duello a Berlino", year = 1943, votes = 20_000)
+        val sky = preview(id = "sky", name = "Il cielo sopra Berlino", year = 1987)
+        val ordered = orderSearchResults(
+            SearchSortMode.POPULARITY,
+            listOf(old, casa, sky, dama, jewels),
+            "berlino",
+            intent
+        ).map { it.id }
+        // A (gioielli, dama) → B (casa di carta) → C (old textual matches).
+        assertEquals(listOf("jewels", "dama", "casa", "old", "sky"), ordered)
     }
 
     @Test
-    fun `popularity sort prefers a word prefix match over fame`() {
-        // "gioielli" è prefisso della parola "gioielli" in "I gioielli di
-        // Parigi": deve superare un titolo famoso con solo contains.
-        val wordPrefix = preview(id = "jewels", name = "I gioielli di Parigi", rating = 7f, votes = 50)
-        val famousContains = preview(id = "famous", name = "Il gioiello mancante", rating = 9f, votes = 5000)
-        val ranked = rankSearchResults("gioielli", listOf(famousContains, wordPrefix))
-        assertEquals(
-            listOf("jewels", "famous"),
-            orderSearchResults(SearchSortMode.POPULARITY, ranked, "gioielli").map { it.id }
+    fun `textual band keeps an exact namesake above a more famous partial match`() {
+        val intent = intent(
+            query = "berlino",
+            primary = listOf(intentTitle(name = "Berlino e i gioielli di Parigi", votes = 739, year = 2023)),
+            related = listOf(intentTitle(name = "La casa di carta", votes = 19_858, year = 2017)),
+            fameByTitle = mapOf("il cielo sopra berlino" to 1_575)
         )
+        val namesake = preview(id = "99", name = "Berlino", year = 1999, votes = 3)
+        val sky = preview(id = "sky", name = "Il cielo sopra Berlino", year = 1987)
+        val ordered = orderSearchResults(
+            SearchSortMode.POPULARITY,
+            listOf(sky, namesake),
+            "berlino",
+            intent
+        ).map { it.id }
+        // Nessun match A/B: dentro C vince la qualità (titolo esatto) sulla fama.
+        assertEquals(listOf("99", "sky"), ordered)
     }
 
     @Test
-    fun `popularity sort follows the Berlin intent ladder for the berlino query`() {
-        // L'utente che digita "berlino" vuole (1) i gioielli 2023, (2) la Dama
-        // con l'ermellino 2026, (3) il franchise Casa de Papel / Da Tokyo a
-        // Berlino, (4) ogni altro titolo ambientato a Berlino — anche con più voti.
-        val jewels = preview(id = "jewels", name = "Berlino e i gioielli di Parigi", year = 2023, votes = 400)
-        val dama = preview(id = "dama", name = "Berlino e la Dama con l'ermellino", year = 2026, votes = 120)
-        val tokyo = preview(id = "tokyo", name = "La casa di carta: Da Tokyo a Berlino", year = 2021, votes = 9000)
-        val oldHit = preview(id = "old", name = "Duello a Berlino", year = 1943, votes = 20000)
-        val dogs = preview(id = "dogs", name = "Dogs of Berlin", year = 2018, votes = 15000)
-        val ranked = rankSearchResults("berlino", listOf(dogs, oldHit, tokyo, dama, jewels))
+    fun `release and rating sorts stay rigid when an intent is resolved`() {
+        val intent = intent(
+            query = "berlino",
+            primary = listOf(intentTitle(name = "Berlino e i gioielli di Parigi", votes = 739, year = 2023)),
+            related = listOf(intentTitle(name = "La casa di carta", votes = 19_858, year = 2017))
+        )
+        val casa = preview(id = "casa", name = "La casa di carta", year = 2017, rating = 8.2f)
+        val jewels = preview(id = "jewels", name = "Berlino e i gioielli di Parigi", year = 2023, rating = 7.1f)
+        val old = preview(id = "old", name = "Duello a Berlino", year = 1943, rating = 8.0f)
+
         assertEquals(
-            listOf("jewels", "dama", "tokyo", "old", "dogs"),
-            orderSearchResults(SearchSortMode.POPULARITY, ranked, "berlino").map { it.id }
+            listOf("jewels", "casa", "old"),
+            orderSearchResults(
+                SearchSortMode.RELEASE,
+                listOf(old, casa, jewels),
+                "berlino",
+                intent
+            ).map { it.id }
+        )
+        assertEquals(
+            listOf("casa", "old", "jewels"),
+            orderSearchResults(
+                SearchSortMode.RATING,
+                listOf(jewels, old, casa),
+                "berlino",
+                intent
+            ).map { it.id }
         )
     }
 
@@ -301,6 +342,56 @@ class SearchResultsRankingTest {
             orderSearchResults(SearchSortMode.POPULARITY, ranked, "berlino").map { it.id }
         )
     }
+
+    @Test
+    fun `without intent an exact title still beats a more famous partial match`() {
+        val exact = preview(id = "exact", name = "Dexter", rating = 6f, votes = 100)
+        val partial = preview(id = "partial", name = "Dexter Discussion", rating = 9f, votes = 9_000)
+        val ranked = rankSearchResults("dexter", listOf(partial, exact))
+        assertEquals(
+            listOf("exact", "partial"),
+            orderSearchResults(SearchSortMode.POPULARITY, ranked, "dexter").map { it.id }
+        )
+    }
+
+    @Test
+    fun `without intent a title prefix beats a more famous contains match`() {
+        val prefix = preview(id = "prefix", name = "Berlino: codice rosso", year = 2025, votes = 50)
+        val contains = preview(id = "contains", name = "Il cielo sopra Berlino", year = 1987, votes = 20_000)
+        val ranked = rankSearchResults("berlino", listOf(contains, prefix))
+        assertEquals(
+            listOf("prefix", "contains"),
+            orderSearchResults(SearchSortMode.POPULARITY, ranked, "berlino").map { it.id }
+        )
+    }
+
+    private fun intent(
+        query: String,
+        primary: List<SearchIntentTitle> = emptyList(),
+        related: List<SearchIntentTitle> = emptyList(),
+        fameByTitle: Map<String, Int> = emptyMap()
+    ): SearchIntent = SearchIntent(
+        query = query,
+        primary = primary,
+        related = related,
+        expansionQueries = emptyList(),
+        fameByTitle = fameByTitle
+    )
+
+    private fun intentTitle(
+        name: String,
+        votes: Int = 0,
+        year: Int? = null,
+        type: ContentType = ContentType.SERIES,
+        aliases: List<String> = emptyList()
+    ): SearchIntentTitle = SearchIntentTitle(
+        displayTitle = name,
+        displayNormalized = searchNormalizeTitle(name),
+        aliases = aliases.map { searchNormalizeTitle(it) },
+        year = year,
+        type = type,
+        fame = votes
+    )
 
     private fun preview(
         id: String,

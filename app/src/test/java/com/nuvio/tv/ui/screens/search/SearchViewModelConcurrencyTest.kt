@@ -16,6 +16,7 @@ import com.nuvio.tv.domain.repository.AddonRepository
 import com.nuvio.tv.domain.repository.CatalogRepository
 import com.nuvio.tv.domain.repository.WatchProgressRepository
 import com.nuvio.tv.ui.components.posteroptions.PosterOptionsController
+import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.CompletableDeferred
@@ -119,6 +120,9 @@ class SearchViewModelConcurrencyTest {
         val extraAddons = mockk<com.nuvio.tv.domain.repository.ExtraAddonRepository>()
         every { extraAddons.getInstalledExtraAddons() } returns flowOf(emptyList())
 
+        val intentResolver = mockk<SearchIntentResolver>()
+        coEvery { intentResolver.resolve(any()) } returns null
+
         return SearchViewModel(
             addonRepository = addonRepository,
             animeAddonRepository = animeAddons,
@@ -129,6 +133,8 @@ class SearchViewModelConcurrencyTest {
             watchProgressRepository = watchProgress,
             watchedSeriesStateHolder = watchedSeries,
             posterOptions = mockk<PosterOptionsController>(relaxed = true),
+            searchIntentResolver = intentResolver,
+            moodSearchApi = mockk(relaxed = true),
             context = mockk<Context>(relaxed = true)
         )
     }

@@ -7,6 +7,14 @@ import com.nuvio.tv.R
 import com.nuvio.tv.core.network.NetworkResult
 import com.nuvio.tv.data.local.LayoutPreferenceDataStore
 import com.nuvio.tv.data.local.SearchHistoryDataStore
+import com.nuvio.tv.data.remote.mood.MoodApiException
+import com.nuvio.tv.data.remote.mood.MoodChip
+import com.nuvio.tv.data.remote.mood.MoodFeedbackRequest
+import com.nuvio.tv.data.remote.mood.MoodFilters
+import com.nuvio.tv.data.remote.mood.MoodRemovedFilters
+import com.nuvio.tv.data.remote.mood.MoodResult
+import com.nuvio.tv.data.remote.mood.MoodSearchApi
+import com.nuvio.tv.data.remote.mood.MoodSearchRequest
 import com.nuvio.tv.domain.model.Addon
 import com.nuvio.tv.domain.model.CatalogDescriptor
 import com.nuvio.tv.domain.model.CatalogRow
@@ -34,6 +42,8 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -44,6 +54,8 @@ import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import javax.inject.Inject
 
 @HiltViewModel
@@ -57,6 +69,8 @@ class SearchViewModel @Inject constructor(
     private val watchProgressRepository: com.nuvio.tv.domain.repository.WatchProgressRepository,
     private val watchedSeriesStateHolder: com.nuvio.tv.data.local.WatchedSeriesStateHolder,
     val posterOptions: com.nuvio.tv.ui.components.posteroptions.PosterOptionsController,
+    private val searchIntentResolver: SearchIntentResolver,
+    private val moodSearchApi: MoodSearchApi,
     @ApplicationContext private val context: Context
 ) : ViewModel() {
 
@@ -102,6 +116,11 @@ class SearchViewModel @Inject constructor(
     private var searchIncludeExtraTab = true
     private var searchIncludeAnimeTab = true
     private var animeTabVisible = true
+    private var moodSearchJob: Job? = null
+    private var moodFiltersJob: Job? = null
+    private var moodRemovedFilters = MoodRemovedFilters()
+    private var lastMoodSubmittedQuery: String? = null
+    private var moodGeneration = 0L
 
     /** Anime results require both the search toggle and a visible Anime tab. */
     private val includeAnimeAddons: Boolean
@@ -127,6 +146,24 @@ class SearchViewModel @Inject constructor(
          * isSearching (and the full-screen skeleton) until that budget expired.
          */
         const val SEARCH_PER_CATALOG_TIMEOUT_MS = 12_000L
+
+        /**
+         * Addons such as the Anime one throttle bursts with HTTP 429: without a
+         * retry their row simply never showed up for the current query, and the
+         * user had to delete and retype letters to get those results. Base
+         * searches get two retries, franchise expansions one, so a rate-limited
+         * addon still lands while the query stays the same.
+         */
+        const val SEARCH_MAX_ATTEMPTS = 3
+        const val SEARCH_EXPANSION_MAX_ATTEMPTS = 2
+        const val SEARCH_RETRY_FIRST_DELAY_MS = 900L
+        const val SEARCH_RETRY_SECOND_DELAY_MS = 2_200L
+
+        /** Slider/filtri Ispirazione: una sola richiesta dopo una raffica di tocchi. */
+        const val MOOD_FILTER_DEBOUNCE_MS = 350L
+        const val MOOD_RESULT_LIMIT = 60
+        const val MAX_MOOD_ADDON_CANDIDATES = 6
+        const val MAX_NORMAL_RECOMMENDATION_QUERIES = 4
     }
 
     init {
@@ -443,10 +480,41 @@ class SearchViewModel @Inject constructor(
             is SearchEvent.DiscoverCatalogChanged -> onDiscoverCatalogChanged(event.catalogKey)
             is SearchEvent.DiscoverGenreChanged -> onDiscoverGenreChanged(event.genre)
             SearchEvent.LoadMoreDiscoverResults -> loadMoreDiscoverResults()
+            is SearchEvent.MoodFiltersChanged -> onMoodFiltersChanged(event.filters)
+            is SearchEvent.MoodDiscoveryChanged -> onMoodDiscoveryChanged(event.discovery)
+            is SearchEvent.RemoveMoodChip -> onRemoveMoodChip(event.chip)
+            is SearchEvent.MoodFiltersPanelChanged ->
+                _uiState.update { it.copy(moodFiltersPanelVisible = event.visible) }
+            is SearchEvent.MoodFeedbackRequested ->
+                _uiState.update { it.copy(moodFeedbackTitle = event.result) }
+            is SearchEvent.MoodFeedback -> sendMoodFeedback(event.result, event.status)
+            SearchEvent.MoodRetry -> performMoodSearch()
+            SearchEvent.MoodNoticeShown -> _uiState.update { it.copy(moodNotice = null) }
         }
     }
 
     private fun onQueryChanged(query: String) {
+        // A typed query is a new search: the detail position saved for the
+        // previous one must not restore focus/scroll over the new results.
+        hasSavedSearchFocus = false
+        // The semantic layer describes the previous phrase: drop it while the
+        // user types and let the next submit re-resolve it. In-flight mood
+        // responses for the old query must not reorder the new results.
+        moodFiltersJob?.cancel()
+        moodSearchJob?.cancel()
+        moodGeneration++
+        _uiState.update {
+            it.copy(
+                moodLoading = false,
+                moodHasSearched = false,
+                moodCandidateTitles = emptyList(),
+                // I chip scelti nella UI restano validi: i filtri non dipendono
+                // dalla frase. Quelli estratti dal testo vecchio no.
+                moodChips = it.moodChips.filter { chip -> chip.source == "ui" },
+                moodSemanticQuery = "",
+                moodPartnerActive = false
+            )
+        }
         _uiState.update {
             val trimmedInput = query.trim()
             it.copy(
@@ -566,7 +634,281 @@ class SearchViewModel @Inject constructor(
     private fun submitSearch() {
         // An explicit submit just skips the remaining debounce; the live run would land anyway.
         liveSearchJob?.cancel()
-        performSearch(_uiState.value.query)
+        val query = _uiState.value.query.trim()
+        performSearch(query)
+        // Barra unica: ogni invio chiede anche l'ordinamento semantico. Senza
+        // testo e senza filtri non c'è nulla da interpretare, quindi si evita
+        // una chiamata inutile al servizio.
+        if (query.length >= MIN_SEARCH_QUERY_LENGTH || _uiState.value.moodFilters.activeCount > 0) {
+            performMoodSearch()
+        }
+    }
+
+    // ============================================================
+    // Ricerca Ispirazione (mood)
+    // ============================================================
+
+    private fun onMoodFiltersChanged(filters: MoodFilters) {
+        _uiState.update { it.copy(moodFilters = filters) }
+        scheduleMoodSearch()
+    }
+
+    private fun onMoodDiscoveryChanged(discovery: Float) {
+        _uiState.update { it.copy(moodDiscovery = discovery.coerceIn(0f, 1f)) }
+        scheduleMoodSearch()
+    }
+
+    private fun scheduleMoodSearch() {
+        moodFiltersJob?.cancel()
+        val state = _uiState.value
+        if (state.query.trim().length < MIN_SEARCH_QUERY_LENGTH &&
+            state.moodFilters.activeCount == 0
+        ) {
+            moodSearchJob?.cancel()
+            moodGeneration++
+            _uiState.update {
+                it.copy(
+                    moodLoading = false,
+                    moodHasSearched = false,
+                    moodCandidateTitles = emptyList(),
+                    moodResults = emptyList(),
+                    moodChips = emptyList(),
+                    moodSemanticQuery = "",
+                    moodPartnerActive = false
+                )
+            }
+            return
+        }
+        moodFiltersJob = viewModelScope.launch {
+            delay(MOOD_FILTER_DEBOUNCE_MS)
+            performMoodSearch()
+        }
+    }
+
+    private fun submitMoodSearch() {
+        liveSearchJob?.cancel()
+        val query = _uiState.value.query.trim()
+        if (query != lastMoodSubmittedQuery) {
+            // Nuova frase: le soppressioni dei chip riguardavano il testo precedente.
+            moodRemovedFilters = MoodRemovedFilters()
+        }
+        _uiState.update {
+            it.copy(submittedQuery = query, error = null, isSearching = false)
+        }
+        // Keep the installed add-on catalogs as a useful fallback. The semantic
+        // endpoint can return an empty list even when the query names a title
+        // available from an add-on (or the mood service is temporarily stale).
+        // The inspiration results remain preferred when they are available.
+        performSearch(query)
+        performMoodSearch()
+    }
+
+    private fun performMoodSearch() {
+        moodFiltersJob?.cancel()
+        moodSearchJob?.cancel()
+        val generation = ++moodGeneration
+        val state = _uiState.value
+        val query = state.query.trim()
+        if (query != lastMoodSubmittedQuery) {
+            if (lastMoodSubmittedQuery != null) {
+                moodRemovedFilters = MoodRemovedFilters()
+            }
+            lastMoodSubmittedQuery = query
+        }
+
+        val request = MoodSearchRequest(
+            query = query,
+            filters = state.moodFilters,
+            removedFilters = moodRemovedFilters,
+            discovery = state.moodDiscovery,
+            limit = MOOD_RESULT_LIMIT
+        )
+        _uiState.update {
+            it.copy(
+                moodLoading = true,
+                moodError = null,
+                isSearching = false,
+                submittedQuery = query
+            )
+        }
+
+        moodSearchJob = viewModelScope.launch {
+            try {
+                val response = moodSearchApi.search(request)
+                if (generation != moodGeneration) return@launch
+                val candidateTitles = response.results.map { it.title }
+                    .normalizedMoodCandidateTitles(query)
+                _uiState.update {
+                    it.copy(
+                        moodLoading = true,
+                        moodResults = response.results,
+                        moodCandidateTitles = candidateTitles,
+                        moodChips = response.chips,
+                        moodSemanticQuery = response.semanticQuery,
+                        moodPartnerActive = response.partnerActive,
+                        moodHasSearched = true,
+                        moodError = null
+                    )
+                }
+                // The service only supplies candidate titles. Resolve every visible
+                // card against installed catalogs so posters, detail ids and playback
+                // remain owned by the add-ons, just like standard search.
+                searchMoodCandidatesInAddons(query, candidateTitles)
+                if (generation == moodGeneration) {
+                    _uiState.update { it.copy(moodLoading = false) }
+                }
+                if (query.isNotEmpty()) {
+                    searchHistoryDataStore.saveRecentSearch(query, MAX_RECENT_SEARCHES)
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (generation != moodGeneration) return@launch
+                android.util.Log.w("SearchVM", "mood search failed", error)
+                // Supabase's mood endpoint is unavailable in some installs. For
+                // a recognizable title, use TMDB only to get similar title names,
+                // then ask the installed add-ons for the actual cards. Con filtri
+                // attivi il fallback non può rispettarli: meglio mostrare l'errore
+                // che presentare titoli non filtrati.
+                val fallbackTitles = if (_uiState.value.moodFilters.activeCount > 0) {
+                    emptyList()
+                } else {
+                    runCatching {
+                        searchIntentResolver.inspirationCandidates(query)
+                    }.getOrDefault(emptyList())
+                        .map { it.displayTitle }
+                        .normalizedMoodCandidateTitles(query)
+                }
+                android.util.Log.w("SearchVM", "inspiration fallback query='$query' candidates=$fallbackTitles")
+                _uiState.update {
+                    it.copy(
+                        moodLoading = fallbackTitles.isNotEmpty(),
+                        moodResults = emptyList(),
+                        moodCandidateTitles = fallbackTitles,
+                        moodSemanticQuery = if (fallbackTitles.isNotEmpty()) "Titoli simili a $query" else "",
+                        moodHasSearched = true,
+                        moodError = if (fallbackTitles.isEmpty()) moodErrorMessage(error) else null
+                    )
+                }
+                if (fallbackTitles.isNotEmpty()) {
+                    searchMoodCandidatesInAddons(query, fallbackTitles)
+                    if (generation == moodGeneration) _uiState.update { it.copy(moodLoading = false) }
+                }
+            }
+        }
+    }
+
+    private fun Iterable<String>.normalizedMoodCandidateTitles(query: String): List<String> =
+        asSequence()
+            .map(String::trim)
+            .filter { it.length >= MIN_SEARCH_QUERY_LENGTH }
+            .filterNot { it.equals(query, ignoreCase = true) }
+            .distinctBy(::searchNormalizeText)
+            .take(MAX_MOOD_ADDON_CANDIDATES)
+            .toList()
+
+    private suspend fun searchMoodCandidatesInAddons(query: String, titles: List<String>) {
+        val searchGenerationForQuery = searchGeneration
+        val targets = buildSearchTargets(_uiState.value.installedAddons)
+        val candidateTitles = titles.normalizedMoodCandidateTitles(query)
+        if (targets.isEmpty() || candidateTitles.isEmpty()) return
+
+        coroutineScope {
+            val semaphore = Semaphore(permits = 2)
+            candidateTitles.forEach { title ->
+                targets.forEach { (addon, catalog) ->
+                    launch {
+                        semaphore.withPermit {
+                            loadCatalog(
+                                addon = addon,
+                                catalog = catalog,
+                                query = query,
+                                generation = searchGenerationForQuery,
+                                searchQuery = title,
+                                reportErrors = false
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun moodErrorMessage(error: Throwable): String = when {
+        error is MoodApiException && error.statusCode == 401 ->
+            context.getString(R.string.search_mood_error_auth)
+        error is MoodApiException && error.statusCode == 404 ->
+            context.getString(R.string.search_mood_error_backend)
+        else -> context.getString(R.string.search_mood_error_generic)
+    }
+
+    private fun onRemoveMoodChip(chip: MoodChip) {
+        val state = _uiState.value
+        if (chip.source == "ui") {
+            // Un filtro scelto nella UI si toglie dalla UI, non con una
+            // soppressione: il backend non deve mai nasconderlo.
+            val filters = state.moodFilters
+            val updated = when (chip.key) {
+                "media_types" -> filters.copy(mediaTypes = filters.mediaTypes - chip.value)
+                "genres" -> filters.copy(genres = filters.genres - chip.value)
+                "cast" -> filters.copy(cast = filters.cast - chip.value)
+                "series_status" -> filters.copy(seriesStatus = filters.seriesStatus - chip.value)
+                "providers" -> filters.copy(providers = filters.providers - chip.value)
+                "exclude_tags" -> filters.copy(excludeTags = filters.excludeTags - chip.value)
+                "runtime_min", "runtime_max" -> filters.copy(runtimeMin = null, runtimeMax = null)
+                "year_min", "year_max" -> filters.copy(yearMin = null, yearMax = null)
+                "country" -> filters.copy(country = null)
+                else -> filters
+            }
+            _uiState.update {
+                it.copy(
+                    moodFilters = updated,
+                    moodChips = it.moodChips.filterNot { item -> item == chip }
+                )
+            }
+        } else {
+            // Chip estratto dalla frase: sopprime solo quel vincolo del parser.
+            moodRemovedFilters = when (chip.key) {
+                "runtime_min", "runtime_max" -> moodRemovedFilters.removeKey("runtime")
+                "year_min", "year_max" -> moodRemovedFilters.removeKey("year")
+                "media_types", "genres", "cast", "series_status", "providers", "exclude_tags" ->
+                    moodRemovedFilters.removeValue(chip.key, chip.value)
+                else -> moodRemovedFilters.removeKey(chip.key)
+            }
+            _uiState.update {
+                it.copy(moodChips = it.moodChips.filterNot { item -> item == chip })
+            }
+        }
+        performMoodSearch()
+    }
+
+    private fun sendMoodFeedback(result: MoodResult, status: String) {
+        _uiState.update { it.copy(moodFeedbackTitle = null) }
+        viewModelScope.launch {
+            try {
+                moodSearchApi.feedback(
+                    MoodFeedbackRequest(
+                        status = status,
+                        tmdbId = result.tmdbId,
+                        mediaType = result.mediaType
+                    )
+                )
+                // Qualsiasi feedback esclude il titolo dalle proposte successive.
+                _uiState.update {
+                    it.copy(
+                        moodResults = it.moodResults.filterNot { item -> item.id == result.id },
+                        moodNotice = context.getString(R.string.search_mood_feedback_saved)
+                    )
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                android.util.Log.w("SearchVM", "mood feedback failed", error)
+                _uiState.update {
+                    it.copy(moodNotice = context.getString(R.string.search_mood_feedback_error))
+                }
+            }
+        }
     }
 
     private fun clearRecentSearches() {
@@ -633,7 +975,8 @@ class SearchViewModel @Inject constructor(
                 it.copy(
                     isSearching = false,
                     error = null,
-                    catalogRows = emptyList()
+                    catalogRows = emptyList(),
+                    searchIntent = null
                 )
             }
             ensureDiscoverLoaded()
@@ -693,7 +1036,14 @@ class SearchViewModel @Inject constructor(
 
             // Rows are left alone here. Clearing them produced an empty frame between the old
             // results and the placeholders below, which is the flash this screen used to show.
-            _uiState.update { it.copy(isSearching = true, error = null, installedAddons = addons) }
+            _uiState.update {
+                it.copy(
+                    isSearching = true,
+                    error = null,
+                    installedAddons = addons,
+                    searchIntent = null
+                )
+            }
 
             if (searchTargets.isEmpty()) {
                 _uiState.update {
@@ -779,6 +1129,57 @@ class SearchViewModel @Inject constructor(
             pendingCatalogResponses = jobs.size
             activeSearchJobs = jobs
 
+            // Resolve what the query means in parallel with the textual search:
+            // the grid shows the base hits immediately, then re-ranks them and
+            // merges the franchise queries as soon as TMDB answers.
+            launch {
+                val intent = searchIntentResolver.resolve(query) ?: return@launch
+                if (!isCurrentSearch(generation, query)) return@launch
+                _uiState.update { it.copy(searchIntent = intent) }
+                val expansions = buildList {
+                    intent.expansionQueries.forEach { add(it to null) }
+                    intent.inspiration.take(MAX_NORMAL_RECOMMENDATION_QUERIES)
+                        .forEach { title ->
+                            title.expansionQuery?.let { add(it to title.type) }
+                        }
+                }.mapNotNull { (rawTitle, type) ->
+                    val title = rawTitle.trim()
+                    if (title.length < MIN_SEARCH_QUERY_LENGTH || title.equals(query, true)) null
+                    else title to type
+                }.distinctBy { searchNormalizeText(it.first) }
+                if (expansions.isEmpty()) return@launch
+                android.util.Log.d(
+                    "SearchVM",
+                    "intent query='$query' " +
+                        "primary=${intent.primary.map { it.displayTitle }} " +
+                        "related=${intent.related.map { it.displayTitle }} " +
+                    "expansions=${expansions.map { it.first }}"
+                )
+                // Don't fan every related title out to every catalog at once: that
+                // creates a burst of 20-30 calls and providers respond with 429.
+                // A title from TMDB also has a media type, so avoid asking movie
+                // catalogs for series (and vice versa).
+                val expansionSemaphore = Semaphore(permits = 2)
+                expansions.forEach { (expansion, mediaType) ->
+                    searchTargets.filter { (_, catalog) ->
+                        mediaType == null || catalog.matchesSearchMediaType(mediaType)
+                    }.forEach { (addon, catalog) ->
+                        launch {
+                            expansionSemaphore.withPermit {
+                                loadCatalog(
+                                    addon = addon,
+                                    catalog = catalog,
+                                    query = query,
+                                    generation = generation,
+                                    searchQuery = expansion,
+                                    reportErrors = false
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             // Wait for all jobs to complete so we can stop showing the global loading state.
             try {
                 jobs.joinAll()
@@ -816,86 +1217,163 @@ class SearchViewModel @Inject constructor(
         addon: Addon,
         catalog: CatalogDescriptor,
         query: String,
-        generation: Long
+        generation: Long,
+        searchQuery: String = query,
+        reportErrors: Boolean = true
     ) {
         val supportsSkip = catalog.supportsExtra("skip")
         val skipStep = catalog.skipStep()
-        val finished = kotlinx.coroutines.withTimeoutOrNull(SEARCH_PER_CATALOG_TIMEOUT_MS) {
-            catalogRepository.getCatalog(
-                addonBaseUrl = addon.baseUrl,
-                addonId = addon.id,
-                addonName = addon.displayName,
-                catalogId = catalog.id,
-                catalogName = catalog.name,
-                type = catalog.apiType,
-                skip = 0,
-                skipStep = skipStep,
-                extraArgs = mapOf("search" to query),
-                supportsSkip = supportsSkip
-            ).collect { result ->
-                when (result) {
-                    is NetworkResult.Success -> {
-                        if (!isCurrentSearch(generation, query)) return@collect
-                        val key = catalogKey(
-                            addonId = addon.id,
-                            addonBaseUrl = addon.baseUrl,
-                            type = catalog.apiType,
-                            catalogId = catalog.id
-                        )
-                        catalogsMap[key] = result.data
-                        pendingCatalogResponses = (pendingCatalogResponses - 1).coerceAtLeast(0)
-                        // A live addon answered: drop any stale failure from an earlier catalog so
-                        // empty results render as "No Results" instead of the error state.
-                        if (uiState.value.error != null) {
-                            _uiState.update { it.copy(error = null) }
-                        }
-                        // First real hits are enough for the grid: stop blocking the skeleton
-                        // while slower catalogs are still in flight.
-                        if (result.data.items.isNotEmpty() && uiState.value.isSearching) {
-                            _uiState.update { it.copy(isSearching = false) }
-                        }
-                        scheduleCatalogRowsUpdate()
-                    }
-                    is NetworkResult.Error -> {
-                        if (!isCurrentSearch(generation, query)) return@collect
-                        pendingCatalogResponses = (pendingCatalogResponses - 1).coerceAtLeast(0)
-                        val detail = result.message.ifBlank {
-                            result.code?.let { "HTTP $it" }
-                                ?: context.getString(com.nuvio.tv.R.string.search_error_failed)
-                        }
-                        android.util.Log.w(
-                            "SearchVM",
-                            "catalog error addon=${addon.displayName} catalog=${catalog.id} " +
-                                "type=${catalog.apiType} code=${result.code} msg=$detail"
-                        )
-                        // Surface the first failure while nothing else has loaded. Any later
-                        // Success clears it again (see branch above).
-                        if (catalogsMap.isEmpty()) {
-                            val labeled = if (detail.contains(':')) {
-                                detail
+        val maxAttempts = if (reportErrors) {
+            SEARCH_MAX_ATTEMPTS
+        } else {
+            SEARCH_EXPANSION_MAX_ATTEMPTS
+        }
+
+        var attempt = 0
+        var lastError: NetworkResult.Error? = null
+        var lastTimedOut = false
+
+        while (true) {
+            attempt++
+            var succeeded = false
+            var emittedError: NetworkResult.Error? = null
+
+            val finished = kotlinx.coroutines.withTimeoutOrNull(SEARCH_PER_CATALOG_TIMEOUT_MS) {
+                catalogRepository.getCatalog(
+                    addonBaseUrl = addon.baseUrl,
+                    addonId = addon.id,
+                    addonName = addon.displayName,
+                    catalogId = catalog.id,
+                    catalogName = catalog.name,
+                    type = catalog.apiType,
+                    skip = 0,
+                    skipStep = skipStep,
+                    extraArgs = mapOf("search" to searchQuery),
+                    supportsSkip = supportsSkip
+                ).collect { result ->
+                    when (result) {
+                        is NetworkResult.Success -> {
+                            if (!isCurrentSearch(generation, query)) return@collect
+                            succeeded = true
+                            val key = catalogKey(
+                                addonId = addon.id,
+                                addonBaseUrl = addon.baseUrl,
+                                type = catalog.apiType,
+                                catalogId = catalog.id
+                            )
+                            // Expansion queries add franchise hits to the same row
+                            // instead of replacing what the base query returned.
+                            val existing = catalogsMap[key]
+                            catalogsMap[key] = if (existing == null) {
+                                result.data
                             } else {
-                                "${addon.displayName}: $detail"
+                                existing.mergeCatalogPage(result.data)
                             }
-                            _uiState.update { it.copy(error = labeled) }
+                            if (reportErrors) {
+                                pendingCatalogResponses = (pendingCatalogResponses - 1).coerceAtLeast(0)
+                            }
+                            // A live addon answered: drop any stale failure from an earlier catalog so
+                            // empty results render as "No Results" instead of the error state.
+                            if (uiState.value.error != null) {
+                                _uiState.update { it.copy(error = null) }
+                            }
+                            // First real hits are enough for the grid: stop blocking the skeleton
+                            // while slower catalogs are still in flight.
+                            if (result.data.items.isNotEmpty() && uiState.value.isSearching) {
+                                _uiState.update { it.copy(isSearching = false) }
+                            }
+                            scheduleCatalogRowsUpdate()
                         }
-                        scheduleCatalogRowsUpdate()
-                    }
-                    NetworkResult.Loading -> {
-                        // No-op; screen shows global loading when empty.
+                        is NetworkResult.Error -> {
+                            emittedError = result
+                        }
+                        NetworkResult.Loading -> {
+                            // No-op; screen shows global loading when empty.
+                        }
                     }
                 }
             }
+
+            if (succeeded) return
+            if (!isCurrentSearch(generation, query)) return
+
+            lastError = emittedError
+            lastTimedOut = finished == null && emittedError == null
+            // Expansion requests are optional. Retrying them after a 429 multiplies
+            // the same burst that caused the provider's rate limit in the first place.
+            val retryable = lastTimedOut ||
+                (lastError?.code != 429 && isRetryableSearchFailure(lastError?.code))
+            if (attempt < maxAttempts && retryable) {
+                android.util.Log.d(
+                    "SearchVM",
+                    "catalog retry addon=${addon.displayName} catalog=${catalog.id} " +
+                        "attempt=$attempt code=${lastError?.code} timeout=$lastTimedOut"
+                )
+                kotlinx.coroutines.delay(searchRetryDelayMs(attempt, lastError?.code))
+                if (!isCurrentSearch(generation, query)) return
+                continue
+            }
+            break
         }
-        if (finished == null && isCurrentSearch(generation, query)) {
-            pendingCatalogResponses = (pendingCatalogResponses - 1).coerceAtLeast(0)
+
+        if (!reportErrors) {
+            android.util.Log.d(
+                "SearchVM",
+                "catalog expansion failed addon=${addon.displayName} catalog=${catalog.id} " +
+                    "attempts=$attempt code=${lastError?.code} timeout=$lastTimedOut"
+            )
+            return
+        }
+
+        pendingCatalogResponses = (pendingCatalogResponses - 1).coerceAtLeast(0)
+        if (lastTimedOut) {
             android.util.Log.w(
                 "SearchVM",
                 "catalog timeout addon=${addon.displayName} catalog=${catalog.id} " +
-                    "after=${SEARCH_PER_CATALOG_TIMEOUT_MS}ms"
+                    "after=${SEARCH_PER_CATALOG_TIMEOUT_MS}ms attempts=$attempt"
             )
             scheduleCatalogRowsUpdate()
+            return
         }
+
+        val detail = lastError?.message?.ifBlank {
+            lastError?.code?.let { "HTTP $it" }
+                ?: context.getString(com.nuvio.tv.R.string.search_error_failed)
+        } ?: context.getString(com.nuvio.tv.R.string.search_error_failed)
+        android.util.Log.w(
+            "SearchVM",
+            "catalog error addon=${addon.displayName} catalog=${catalog.id} " +
+                "type=${catalog.apiType} code=${lastError?.code} msg=$detail attempts=$attempt"
+        )
+        // Surface the first failure while nothing else has loaded. Any later
+        // Success clears it again (see branch above).
+        if (catalogsMap.isEmpty()) {
+            val labeled = if (detail.contains(':')) {
+                detail
+            } else {
+                "${addon.displayName}: $detail"
+            }
+            _uiState.update { it.copy(error = labeled) }
+        }
+        scheduleCatalogRowsUpdate()
     }
+
+    private fun isRetryableSearchFailure(code: Int?): Boolean =
+        code == null || code == 429 || code in 500..599
+
+    private fun searchRetryDelayMs(attempt: Int, code: Int?): Long = when {
+        code == 429 -> 4_000L * attempt
+        attempt <= 1 -> SEARCH_RETRY_FIRST_DELAY_MS
+        else -> SEARCH_RETRY_SECOND_DELAY_MS
+    }
+
+    private fun CatalogDescriptor.matchesSearchMediaType(mediaType: ContentType): Boolean =
+        when (mediaType) {
+            ContentType.MOVIE -> apiType.equals("movie", ignoreCase = true)
+            ContentType.SERIES -> apiType.equals("series", ignoreCase = true) ||
+                apiType.equals("tv", ignoreCase = true)
+            else -> true
+        }
 
     private fun isCurrentSearch(generation: Long, query: String): Boolean =
         generation == searchGeneration && uiState.value.submittedQuery.trim() == query

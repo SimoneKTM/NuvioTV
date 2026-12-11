@@ -20,14 +20,22 @@ import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.zIndex
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -51,12 +59,26 @@ import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.Category
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Explore
+import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.PlayCircleOutline
+import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.Slider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -81,32 +103,51 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.tv.material3.Border
 import androidx.tv.material3.Button
 import androidx.tv.material3.ButtonDefaults
+import androidx.tv.material3.Card
+import androidx.tv.material3.CardDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
+import androidx.tv.material3.FilterChip
+import androidx.tv.material3.FilterChipDefaults
 import androidx.tv.material3.Text
 import com.nuvio.tv.LocalSidebarExpanded
 import com.nuvio.tv.LocalFocusPrimeRail
 import com.nuvio.tv.LocalContentFocusRequester
 import com.nuvio.tv.R
+import com.nuvio.tv.data.remote.mood.MoodChip
+import com.nuvio.tv.data.remote.mood.MoodFilters
+import com.nuvio.tv.data.remote.mood.MoodResult
 import com.nuvio.tv.domain.model.CardDepthSurface
 import com.nuvio.tv.domain.model.DiscoverLocation
 import com.nuvio.tv.domain.model.MetaPreview
@@ -116,6 +157,7 @@ import com.nuvio.tv.ui.components.DropdownOption
 import com.nuvio.tv.ui.components.DropdownPicker
 import com.nuvio.tv.ui.components.EmptyScreenState
 import com.nuvio.tv.ui.components.ErrorState
+import com.nuvio.tv.ui.components.NuvioDialog
 import com.nuvio.tv.ui.components.GridContentCard
 import com.nuvio.tv.ui.components.PosterCardDefaults
 import com.nuvio.tv.ui.components.PosterCardStyle
@@ -126,6 +168,7 @@ import com.nuvio.tv.ui.util.dpadRepeatThrottle
 import com.nuvio.tv.ui.util.recompositionHighlighter
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -149,7 +192,7 @@ private val SIDEBAR_PANEL_CLEARANCE = 240.dp
 private val SIDEBAR_COLLAPSED_CLEARANCE = 72.dp
 
 /** Maximum recent-search entries shown under the virtual keyboard. */
-private const val PANEL_RECENT_SEARCH_LIMIT = 4
+private const val PANEL_RECENT_SEARCH_LIMIT = 3
 
 /** One cell of the merged single results grid, carrying the addon that produced it. */
 private data class SearchGridEntry(
@@ -361,6 +404,7 @@ fun SearchScreen(
     var lastFocusedGridItemIndex by remember { mutableIntStateOf(-1) }
     val keyboardFirstKeyFocusRequester = remember { FocusRequester() }
     val resultsFirstItemFocusRequester = remember { FocusRequester() }
+    val moodToolbarFirstFocusRequester = remember { FocusRequester() }
     var isKeyboardFocusActive by remember { mutableStateOf(false) }
     val keyboardSpaceKeyFocusRequester = remember { FocusRequester() }
     // How the merged grid is ordered: relevance/popularity (default), newest release, or rating.
@@ -376,12 +420,37 @@ fun SearchScreen(
     // in MainActivity, quindi la tastiera è solo visibilità, non ruba il focus.
     var inputAreaActive by remember { mutableStateOf(true) }
     var pendingKeyboardFocus by remember { mutableStateOf(false) }
+    var inputAreaHideJob by remember { mutableStateOf<Job?>(null) }
+    // Focus can bounce for a frame while the grid re-lays out (4 <-> 6 columns
+    // when the panel collapses). Hiding the panel immediately made the keyboard
+    // blink away and back on every result update, so only collapse once the
+    // input area has really been idle; showing it is always immediate.
+    val showInputArea: () -> Unit = {
+        inputAreaHideJob?.cancel()
+        inputAreaHideJob = null
+        inputAreaActive = true
+    }
+    val scheduleInputAreaHide: (Long) -> Unit = { hideDelayMs ->
+        inputAreaHideJob?.cancel()
+        inputAreaHideJob = coroutineScope.launch {
+            delay(hideDelayMs)
+            if (
+                !pendingKeyboardFocus &&
+                !isSearchFieldFocused &&
+                !isKeyboardFocusActive &&
+                !isRecentSearchSectionFocused
+            ) {
+                inputAreaActive = false
+            }
+        }
+    }
     LaunchedEffect(inputAreaActive, pendingKeyboardFocus) {
         if (inputAreaActive && pendingKeyboardFocus) {
             delay(50)
             val focused = runCatching { keyboardFirstKeyFocusRequester.requestFocus() }.getOrDefault(false)
             if (!focused) {
                 focusManager.moveFocus(FocusDirection.Down)
+                scheduleInputAreaHide(120L)
             }
             pendingKeyboardFocus = false
         }
@@ -392,7 +461,7 @@ fun SearchScreen(
     // by the search field's click handler, so it first brings the collapsed keyboard panel
     // back (inputAreaActive = true) before requesting focus on its first key.
     val requestKeyboardFocus: () -> Unit = {
-        inputAreaActive = true
+        showInputArea()
         coroutineScope.launch {
             repeat(2) { withFrameNanos { } }
             delay(50)
@@ -422,6 +491,7 @@ fun SearchScreen(
     val mergedResults by produceState(
         initialValue = emptyList<SearchGridEntry>(),
         uiState.catalogRows,
+        uiState.searchIntent,
         trimmedQuery,
         sortMode
     ) {
@@ -461,7 +531,8 @@ fun SearchScreen(
             val ordered = orderSearchResults(
                 sortMode,
                 rankSearchResults(trimmedQuery, entryByKey.values.map { it.item }),
-                trimmedQuery
+                trimmedQuery,
+                uiState.searchIntent
             ).mapNotNull { item -> entryByKey["${item.apiType}:${item.id}"] }
             ordered
         }
@@ -471,8 +542,69 @@ fun SearchScreen(
         trimmedQuery.length >= MIN_SEARCH_QUERY_LENGTH &&
             trimmedQuery != trimmedSubmittedQuery
     }
-    val canMoveToResults = remember(trimmedSubmittedQuery, mergedResults) {
-        trimmedSubmittedQuery.length >= MIN_SEARCH_QUERY_LENGTH && mergedResults.isNotEmpty()
+
+    // Il servizio semantico fornisce solo titoli candidati; le card mostrate
+    // restano sempre quelle dei cataloghi installati. L'ordine semantico passa
+    // davanti ai risultati testuali senza nasconderli: la barra è unica e ibrida.
+    val visibleMoodEntries = remember(
+        uiState.moodCandidateTitles,
+        uiState.moodResults,
+        uiState.moodFilters,
+        uiState.moodHasSearched,
+        trimmedSubmittedQuery,
+        mergedResults
+    ) {
+        val rankedTitles = (uiState.moodResults.map { it.title } + uiState.moodCandidateTitles)
+            .distinctBy(::searchNormalizeTitle)
+        val candidateRanks = rankedTitles.mapIndexed { index, title ->
+            searchNormalizeTitle(title) to index
+        }.toMap()
+        // La corrispondenza esatta del titolo digitato resta davanti a tutto.
+        val queryKey = searchNormalizeTitle(trimmedSubmittedQuery)
+        val queryMatches = mergedResults.filter {
+            queryKey.isNotBlank() && searchNormalizeTitle(it.item.name) == queryKey
+        }
+        val candidateMatches = mergedResults.mapNotNull { entry ->
+            candidateRanks[searchNormalizeTitle(entry.item.name)]?.let { rank -> rank to entry }
+        }.sortedBy { it.first }.map { it.second }
+        val ordered = (queryMatches + candidateMatches).distinctBy { it.key() }
+        if (ordered.isNotEmpty()) {
+            ordered
+        } else if (uiState.moodHasSearched && uiState.moodFilters.activeCount > 0) {
+            // I filtri della UI vincono sul testo: senza candidati che li
+            // rispettino non si ripiega sui risultati testuali non filtrati.
+            emptyList()
+        } else {
+            mergedResults
+        }
+    }
+    val displayResults = remember(
+        visibleMoodEntries,
+        mergedResults,
+        uiState.moodHasSearched,
+        uiState.moodFilters.activeCount
+    ) {
+        when {
+            !uiState.moodHasSearched -> mergedResults
+            uiState.moodFilters.activeCount > 0 -> visibleMoodEntries
+            else -> {
+                val semanticKeys = visibleMoodEntries.map { it.key() }.toSet()
+                visibleMoodEntries + mergedResults.filterNot { it.key() in semanticKeys }
+            }
+        }
+    }
+    val activeResultsFocusRequester = if (displayResults.isNotEmpty()) {
+        resultsFirstItemFocusRequester
+    } else {
+        null
+    }
+    val canMoveToResults = displayResults.isNotEmpty() &&
+        (trimmedSubmittedQuery.length >= MIN_SEARCH_QUERY_LENGTH || uiState.moodHasSearched)
+
+    LaunchedEffect(uiState.moodNotice) {
+        val notice = uiState.moodNotice ?: return@LaunchedEffect
+        Toast.makeText(context, notice, Toast.LENGTH_SHORT).show()
+        viewModel.onEvent(SearchEvent.MoodNoticeShown)
     }
     val submitCurrentQuery: (String) -> Unit = { submittedQuery ->
         viewModel.onEvent(SearchEvent.SubmitSearch)
@@ -666,11 +798,15 @@ fun SearchScreen(
             SearchInputField(
                 query = uiState.query,
                 canMoveToResults = canMoveToResults,
+                moodFiltersActiveCount = uiState.moodFilters.activeCount,
+                onOpenMoodFilters = {
+                    viewModel.onEvent(SearchEvent.MoodFiltersPanelChanged(true))
+                },
                 voiceFocusRequester = if (isVoiceSearchAvailable) voiceFocusRequester else null,
                 searchFocusRequester = searchFocusRequester,
                 onSearchFieldFocusChanged = { focused ->
                     isSearchFieldFocused = focused
-                    if (focused) inputAreaActive = true
+                    if (focused) showInputArea()
                 },
                 onQueryChanged = handleQueryChanged,
                 onSubmit = {
@@ -709,13 +845,22 @@ fun SearchScreen(
         ) {
             Column(
                 modifier = Modifier
-                    .width(SEARCH_LEFT_PANEL_WIDTH)
+                    // La larghezza comprende anche lo spazio del rail: senza
+                    // questo extra i tasti venivano compressi (32dp invece di
+                    // 38dp) e la colonna sinistra sembrava incollata al bordo.
+                    .width(SEARCH_LEFT_PANEL_WIDTH + SIDEBAR_COLLAPSED_CLEARANCE)
                     .fillMaxHeight()
-                    .padding(start = SIDEBAR_COLLAPSED_CLEARANCE, top = NuvioTheme.spacing.lg)
-                    // Bigger keys + up to four recents can exceed the panel height on
-                    // 540dp-tall Fire TVs: scroll instead of clipping, focus auto-scrolls.
-                    .verticalScroll(rememberScrollState())
+                    .clipToBounds()
+                    .padding(
+                        start = SIDEBAR_COLLAPSED_CLEARANCE,
+                        top = NuvioTheme.spacing.lg,
+                        bottom = NuvioTheme.spacing.lg
+                    )
             ) {
+                // La tastiera resta FISSA in cima al pannello. Solo le ricerche
+                // recenti scorrono sotto di essa quando non ci stanno: prima era
+                // l'intero pannello a scorrere e i tasti finivano sotto la barra
+                // di ricerca (sovrapposizione in alto a sinistra).
                 SearchVirtualKeyboard(
                     onKey = { key -> handleQueryChanged(uiState.query + key) },
                     onSpace = { handleQueryChanged(uiState.query + " ") },
@@ -728,22 +873,18 @@ fun SearchScreen(
                     searchFieldFocusRequester = searchFocusRequester,
                     // Only bind the right-arrow target while the grid is actually composed:
                     // an unattached FocusRequester fails the move silently (or worse).
-                    resultsFocusRequester = if (mergedResults.isNotEmpty()) {
-                        resultsFirstItemFocusRequester
-                    } else {
-                        null
-                    },
+                    resultsFocusRequester = activeResultsFocusRequester,
                     spaceKeyFocusRequester = keyboardSpaceKeyFocusRequester,
                     onFocusChanged = { focused ->
                         isKeyboardFocusActive = focused
-                        if (focused) inputAreaActive = true
+                        if (focused) showInputArea()
                     },
                     onMoveToRecents = if (panelRecentSearches.isNotEmpty()) {
                         { runCatching { recentFirstItemFocusRequester.requestFocus() } }
                     } else {
                         null
                     },
-                    onMoveToResults = if (mergedResults.isNotEmpty()) {
+                    onMoveToResults = if (activeResultsFocusRequester != null) {
                         { focusResults = true }
                     } else {
                         null
@@ -752,24 +893,36 @@ fun SearchScreen(
 
                 if (panelRecentSearches.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(NuvioTheme.spacing.lg))
-                    RecentSearchesPanel(
-                        recentSearches = panelRecentSearches,
-                        onSearchSelected = submitRecentSearch,
-                        onSectionFocusChanged = { focused ->
-                            isRecentSearchSectionFocused = focused
-                            if (focused) inputAreaActive = true
-                        },
-                        firstItemFocusRequester = recentFirstItemFocusRequester,
-                        resultsFocusRequester = if (mergedResults.isNotEmpty()) {
-                            resultsFirstItemFocusRequester
-                        } else {
-                            null
-                        },
-                        onSubmit = {
-                            submitCurrentQuery(uiState.query.trim())
-                            focusResults = true
+                    // Regione dedicata: scorre solo questa, mai la tastiera.
+                    // Il peso massimo è lo spazio rimasto sotto i tasti.
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .clipToBounds()
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState())
+                        ) {
+                            RecentSearchesPanel(
+                                recentSearches = panelRecentSearches,
+                                onSearchSelected = submitRecentSearch,
+                                onSectionFocusChanged = { focused ->
+                                    isRecentSearchSectionFocused = focused
+                                    if (focused) showInputArea()
+                                },
+                                firstItemFocusRequester = recentFirstItemFocusRequester,
+                                resultsFocusRequester = activeResultsFocusRequester,
+                                onSubmit = {
+                                    submitCurrentQuery(uiState.query.trim())
+                                    focusResults = true
+                                }
+                            )
+                            Spacer(modifier = Modifier.height(NuvioTheme.spacing.xxl))
                         }
-                    )
+                    }
                 }
             }
         }
@@ -783,10 +936,54 @@ fun SearchScreen(
             initialFirstVisibleItemIndex = savedResultsScroll?.first ?: 0,
             initialFirstVisibleItemScrollOffset = savedResultsScroll?.second ?: 0
         )
+        // A new query or sort order always starts from the first result. The grid
+        // keeps its first visible index across data changes; with the on-screen
+        // keyboard narrowing a row from 6 to 4 columns, that stale index used to
+        // hide the first row (the intended titles) above the viewport.
+        var lastGridOrigin by remember {
+            mutableStateOf(uiState.submittedQuery.trim() to sortMode)
+        }
+        var pendingGridTopReset by remember { mutableStateOf(false) }
+        LaunchedEffect(uiState.submittedQuery, sortMode) {
+            val origin = uiState.submittedQuery.trim() to sortMode
+            if (origin == lastGridOrigin) return@LaunchedEffect
+            lastGridOrigin = origin
+            // Changing what is shown invalidates the focus/scroll saved for the
+            // query we came back from.
+            viewModel.hasSavedSearchFocus = false
+            restoringSearchFocus.value = false
+            pendingGridTopReset = true
+            runCatching { resultsGridState.scrollToItem(0) }
+        }
+        LaunchedEffect(displayResults, pendingGridTopReset) {
+            if (pendingGridTopReset && displayResults.isNotEmpty()) {
+                runCatching { resultsGridState.scrollToItem(0) }
+                pendingGridTopReset = false
+            }
+        }
+        // Intent/franchise resolution arrives after the first textual hits and can
+        // prepend a better title (e.g. the upcoming "Tokyo Revengers" before the
+        // 2021 series). LazyGrid keeps the previously visible item pinned by key,
+        // so the new row 1 stayed hidden until focus entered the grid. While the
+        // user is still in the input area, follow the list and keep row 1 visible;
+        // while browsing results, leave the viewport where it is.
+        val firstResultKey = displayResults.firstOrNull()?.key()
+        var lastFirstResultKey by remember { mutableStateOf<String?>(null) }
+        LaunchedEffect(firstResultKey, inputAreaActive) {
+            if (firstResultKey == null) {
+                lastFirstResultKey = null
+                return@LaunchedEffect
+            }
+            val firstChanged = firstResultKey != lastFirstResultKey
+            lastFirstResultKey = firstResultKey
+            if (firstChanged && inputAreaActive && !restoringSearchFocus.value) {
+                runCatching { resultsGridState.scrollToItem(0) }
+            }
+        }
         // Skeleton only while there is nothing real to show. Once any hit arrives the grid
         // takes over even if slower catalogs are still loading (footer covers the rest).
-        val showGhostSkeleton = (hasPendingUnsubmittedQuery || uiState.isSearching) &&
-            mergedResults.isEmpty()
+        val showGhostSkeleton = (hasPendingUnsubmittedQuery || uiState.isSearching || uiState.moodLoading) &&
+            displayResults.isEmpty()
 
         Box(
             modifier = Modifier
@@ -795,111 +992,197 @@ fun SearchScreen(
                 .clipToBounds()
                 .recompositionHighlighter()
         ) {
-            when {
-                showGhostSkeleton -> {
-                    SearchResultsSkeletonGrid(
-                        posterCardStyle = posterCardStyle,
-                        modifier = Modifier
+            val showMoodToolbar = uiState.moodHasSearched ||
+                uiState.moodFilters.activeCount > 0 ||
+                uiState.moodChips.isNotEmpty()
+            Column(modifier = Modifier.fillMaxSize()) {
+                if (showMoodToolbar) {
+                    MoodToolbar(
+                        chips = uiState.moodChips,
+                        discovery = uiState.moodDiscovery,
+                        resultCount = displayResults.size,
+                        semanticQuery = uiState.moodSemanticQuery,
+                        startPadding = if (inputAreaActive) {
+                            NuvioTheme.spacing.lg
+                        } else {
+                            SIDEBAR_COLLAPSED_CLEARANCE
+                        },
+                        onRemoveChip = { chip ->
+                            viewModel.onEvent(SearchEvent.RemoveMoodChip(chip))
+                        },
+                        onDiscoveryChange = { value ->
+                            viewModel.onEvent(SearchEvent.MoodDiscoveryChanged(value))
+                        },
+                        firstFocusRequester = moodToolbarFirstFocusRequester,
+                        resultsFocusRequester = resultsFirstItemFocusRequester,
+                        onUpToSearch = {
+                            runCatching { searchFocusRequester.requestFocus() }
+                        }
                     )
                 }
+                Box(modifier = Modifier.weight(1f)) {
+                    when {
+                        displayResults.isNotEmpty() -> {
+                            SingleSearchResultsGrid(
+                                entries = displayResults,
+                                gridState = resultsGridState,
+                                posterCardStyle = posterCardStyle,
+                                showPosterLabels = uiState.posterLabelsEnabled,
+                                isItemWatched = { item ->
+                                    val isSeries = item.apiType.equals("series", ignoreCase = true) ||
+                                        item.apiType.equals("tv", ignoreCase = true)
+                                    if (isSeries) item.id in watchedSeriesIds else item.id in watchedMovieIds
+                                },
+                                entryFocusRequester = resultsFirstItemFocusRequester,
+                                restorerFocusedIndex = if (restoringSearchFocus.value) viewModel.savedFocusItemIndex else -1,
+                                focusedItemIndex = when {
+                                    restoringSearchFocus.value -> viewModel.savedFocusItemIndex
+                                    focusResults -> 0
+                                    else -> -1
+                                },
+                                onItemFocused = { itemIndex ->
+                                    if (focusResults) {
+                                        focusResults = false
+                                    }
+                                    if (restoringSearchFocus.value) {
+                                        restoringSearchFocus.value = false
+                                        didRestoreSearchFocus.value = true
+                                        viewModel.hasSavedSearchFocus = false
+                                    }
+                                    // User manually navigated to a result: cancel any
+                                    // pending auto-focus so it doesn't steal focus later.
+                                    pendingFocusMoveToResultsQuery = null
+                                    lastFocusedGridItemIndex = itemIndex
+                                    // The keyboard slides away while the results hold
+                                    // focus. Debounced so a focus bounce during the
+                                    // column re-layout cannot make it blink.
+                                    scheduleInputAreaHide(140L)
+                                },
+                                onItemClick = { id, type, addonBaseUrl ->
+                                    // Save focus state to ViewModel before navigating
+                                    viewModel.savedFocusItemIndex = lastFocusedGridItemIndex.coerceAtLeast(0)
+                                    viewModel.savedResultsScrollPosition =
+                                        resultsGridState.firstVisibleItemIndex to resultsGridState.firstVisibleItemScrollOffset
+                                    viewModel.hasSavedSearchFocus = true
+                                    val clickedItem = uiState.catalogRows
+                                        .flatMap { it.items }
+                                        .firstOrNull { it.id == id }
+                                    HeroBackdropState.update(clickedItem?.backdropUrl)
+                                    onNavigateToDetail(id, type, addonBaseUrl)
+                                },
+                                onItemLongPress = { item, addonBaseUrl ->
+                                    // I titoli arrivati dal servizio semantico aprono il
+                                    // feedback; gli altri restano sul menu poster.
+                                    val moodResult = uiState.moodResults.firstOrNull {
+                                        searchNormalizeTitle(it.title) == searchNormalizeTitle(item.name)
+                                    }
+                                    if (moodResult != null) {
+                                        viewModel.onEvent(
+                                            SearchEvent.MoodFeedbackRequested(moodResult)
+                                        )
+                                    } else {
+                                        viewModel.posterOptions.show(item, addonBaseUrl)
+                                    }
+                                },
+                                onFirstColumnLeftPress = {
+                                    if (focusPrimeRail?.invoke() != true) {
+                                        showInputArea()
+                                        pendingKeyboardFocus = true
+                                    }
+                                },
+                                onFirstRowUpPress = {
+                                    // Con la striscia semantica visibile, su dalla
+                                    // prima riga porta ai chip/slider; altrimenti
+                                    // direttamente al campo di ricerca.
+                                    val movedToToolbar = showMoodToolbar && runCatching {
+                                        moodToolbarFirstFocusRequester.requestFocus()
+                                    }.getOrDefault(false)
+                                    if (!movedToToolbar) {
+                                        runCatching { searchFocusRequester.requestFocus() }
+                                    }
+                                },
+                                showLoadingFooter = uiState.isSearching ||
+                                    hasPendingUnsubmittedQuery ||
+                                    uiState.moodLoading,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
 
-                trimmedQuery.length < MIN_SEARCH_QUERY_LENGTH && !uiState.isSearching -> {
-                    EmptyScreenState(
-                        title = stringResource(R.string.search_start_title),
-                        subtitle = stringResource(R.string.search_start_subtitle),
-                        icon = Icons.Default.Search
-                    )
-                }
+                        showGhostSkeleton -> {
+                            SearchResultsSkeletonGrid(
+                                posterCardStyle = posterCardStyle,
+                                modifier = Modifier
+                            )
+                        }
 
-                mergedResults.isNotEmpty() -> {
-                    Column(modifier = Modifier.fillMaxSize()) {
-                        SingleSearchResultsGrid(
-                            entries = mergedResults,
-                            gridState = resultsGridState,
-                            posterCardStyle = posterCardStyle,
-                            showPosterLabels = uiState.posterLabelsEnabled,
-                            isItemWatched = { item ->
-                                val isSeries = item.apiType.equals("series", ignoreCase = true) ||
-                                    item.apiType.equals("tv", ignoreCase = true)
-                                if (isSeries) item.id in watchedSeriesIds else item.id in watchedMovieIds
-                            },
-                            entryFocusRequester = resultsFirstItemFocusRequester,
-                            restorerFocusedIndex = if (restoringSearchFocus.value) viewModel.savedFocusItemIndex else -1,
-                            focusedItemIndex = when {
-                                restoringSearchFocus.value -> viewModel.savedFocusItemIndex
-                                focusResults -> 0
-                                else -> -1
-                            },
-                            onItemFocused = { itemIndex ->
-                                if (focusResults) {
-                                    focusResults = false
-                                }
-                                if (restoringSearchFocus.value) {
-                                    restoringSearchFocus.value = false
-                                    didRestoreSearchFocus.value = true
-                                    viewModel.hasSavedSearchFocus = false
-                                }
-                                // User manually navigated to a result â€” cancel any
-                                // pending auto-focus so it doesn't steal focus later.
-                                pendingFocusMoveToResultsQuery = null
-                                lastFocusedGridItemIndex = itemIndex
-                                // The keyboard slides away while the results hold focus.
-                                inputAreaActive = false
-                            },
-                            onItemClick = { id, type, addonBaseUrl ->
-                                // Save focus state to ViewModel before navigating
-                                viewModel.savedFocusItemIndex = lastFocusedGridItemIndex.coerceAtLeast(0)
-                                viewModel.savedResultsScrollPosition =
-                                    resultsGridState.firstVisibleItemIndex to resultsGridState.firstVisibleItemScrollOffset
-                                viewModel.hasSavedSearchFocus = true
-                                val clickedItem = uiState.catalogRows
-                                    .flatMap { it.items }
-                                    .firstOrNull { it.id == id }
-                                HeroBackdropState.update(clickedItem?.backdropUrl)
-                                onNavigateToDetail(id, type, addonBaseUrl)
-                            },
-                            onItemLongPress = { item, addonBaseUrl ->
-                                viewModel.posterOptions.show(item, addonBaseUrl)
-                            },
-                            onFirstColumnLeftPress = {
-                                if (focusPrimeRail?.invoke() != true) {
-                                    inputAreaActive = true
-                                    pendingKeyboardFocus = true
-                                }
-                            },
-                            onFirstRowUpPress = {
-                                runCatching { searchFocusRequester.requestFocus() }
-                            },
-                            showLoadingFooter = uiState.isSearching || hasPendingUnsubmittedQuery,
-                            modifier = Modifier.weight(1f)
-                        )
+                        trimmedQuery.length < MIN_SEARCH_QUERY_LENGTH &&
+                            !uiState.isSearching &&
+                            !uiState.moodHasSearched -> {
+                            EmptyScreenState(
+                                title = stringResource(R.string.search_start_title),
+                                subtitle = stringResource(R.string.search_start_subtitle),
+                                icon = Icons.Default.Search
+                            )
+                        }
+
+                        uiState.error != null -> {
+                            ErrorState(
+                                message = uiState.error ?: stringResource(R.string.search_error_failed),
+                                onRetry = { viewModel.onEvent(SearchEvent.Retry) },
+                                retryFocusRequester = resultsFirstItemFocusRequester
+                            )
+                        }
+
+                        uiState.moodError != null -> {
+                            ErrorState(
+                                message = uiState.moodError
+                                    ?: stringResource(R.string.search_mood_error_generic),
+                                onRetry = { viewModel.onEvent(SearchEvent.MoodRetry) },
+                                retryFocusRequester = resultsFirstItemFocusRequester
+                            )
+                        }
+
+                        (hasPendingUnsubmittedQuery || uiState.isSearching || uiState.moodLoading) -> {
+                            SearchResultsSkeletonGrid(
+                                posterCardStyle = posterCardStyle,
+                                modifier = Modifier
+                            )
+                        }
+
+                        else -> {
+                            EmptyScreenState(
+                                title = stringResource(R.string.search_no_results_title),
+                                subtitle = stringResource(R.string.search_no_results_subtitle),
+                                icon = Icons.Default.Search
+                            )
+                        }
                     }
-                }
-
-                (hasPendingUnsubmittedQuery || uiState.isSearching) -> {
-                    SearchResultsSkeletonGrid(
-                        posterCardStyle = posterCardStyle,
-                        modifier = Modifier
-                    )
-                }
-
-                uiState.error != null -> {
-                    ErrorState(
-                        message = uiState.error ?: stringResource(R.string.search_error_failed),
-                        onRetry = { viewModel.onEvent(SearchEvent.Retry) }
-                    )
-                }
-
-                else -> {
-                    EmptyScreenState(
-                        title = stringResource(R.string.search_no_results_title),
-                        subtitle = stringResource(R.string.search_no_results_subtitle),
-                        icon = Icons.Default.Search
-                    )
                 }
             }
         }
         }
+    }
+
+    if (uiState.moodFiltersPanelVisible) {
+        MoodFiltersDialog(
+            initialFilters = uiState.moodFilters,
+            onDismiss = { viewModel.onEvent(SearchEvent.MoodFiltersPanelChanged(false)) },
+            onApply = { filters ->
+                viewModel.onEvent(SearchEvent.MoodFiltersChanged(filters))
+                viewModel.onEvent(SearchEvent.MoodFiltersPanelChanged(false))
+            }
+        )
+    }
+
+    val feedbackResult = uiState.moodFeedbackTitle
+    if (feedbackResult != null) {
+        MoodFeedbackDialog(
+            result = feedbackResult,
+            onAction = { status ->
+                viewModel.onEvent(SearchEvent.MoodFeedback(feedbackResult, status))
+            },
+            onDismiss = { viewModel.onEvent(SearchEvent.MoodFeedbackRequested(null)) }
+        )
     }
 
     val posterOptionsState by viewModel.posterOptions.state.collectAsState()
@@ -922,6 +1205,8 @@ fun SearchScreen(
 private fun SearchInputField(
     query: String,
     canMoveToResults: Boolean,
+    moodFiltersActiveCount: Int,
+    onOpenMoodFilters: () -> Unit,
     voiceFocusRequester: FocusRequester?,
     searchFocusRequester: FocusRequester,
     onSearchFieldFocusChanged: (Boolean) -> Unit,
@@ -943,6 +1228,7 @@ private fun SearchInputField(
     isScreenActive: Boolean = true
 ) {
     var isDiscoverButtonFocused by remember { mutableStateOf(false) }
+    var isFiltersButtonFocused by remember { mutableStateOf(false) }
     var isVoiceButtonFocused by remember { mutableStateOf(false) }
     var isClearButtonFocused by remember { mutableStateOf(false) }
     var isSearchFieldFocused by remember { mutableStateOf(false) }
@@ -1115,7 +1401,7 @@ private fun SearchInputField(
         ) {
             Text(
                 text = if (query.isEmpty()) {
-                    stringResource(R.string.search_placeholder)
+                    stringResource(R.string.search_hybrid_placeholder)
                 } else {
                     query
                 },
@@ -1148,6 +1434,70 @@ private fun SearchInputField(
                     contentDescription = stringResource(R.string.cd_clear_search),
                     tint = NuvioTheme.colors.TextPrimary
                 )
+            }
+        }
+
+        IconButton(
+            onClick = onOpenMoodFilters,
+            modifier = Modifier
+                .onFocusChanged { isFiltersButtonFocused = it.isFocused }
+                .onPreviewKeyEvent { keyEvent ->
+                    if (keyEvent.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_DOWN &&
+                        keyEvent.nativeKeyEvent.action == KeyEvent.ACTION_DOWN &&
+                        onMoveToKeyboard != null
+                    ) {
+                        onMoveToKeyboard()
+                        true
+                    } else {
+                        false
+                    }
+                }
+                .size(NuvioTheme.spacing.xxl)
+                .border(
+                    width = if (isFiltersButtonFocused || moodFiltersActiveCount > 0) {
+                        NuvioTheme.spacing.xxs
+                    } else {
+                        NuvioTheme.spacing.hairline
+                    },
+                    color = if (isFiltersButtonFocused) {
+                        NuvioTheme.colors.FocusRing
+                    } else if (moodFiltersActiveCount > 0) {
+                        NuvioTheme.colors.Secondary
+                    } else {
+                        NuvioTheme.colors.Border
+                    },
+                    shape = fieldShape
+                )
+                .background(
+                    color = if (moodFiltersActiveCount > 0) {
+                        NuvioTheme.colors.Secondary.copy(alpha = 0.18f)
+                    } else {
+                        NuvioTheme.colors.BackgroundCard
+                    },
+                    shape = fieldShape
+                )
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xxs)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.FilterList,
+                    contentDescription = stringResource(R.string.search_mood_filters),
+                    tint = if (moodFiltersActiveCount > 0) {
+                        NuvioTheme.colors.Secondary
+                    } else {
+                        NuvioTheme.colors.TextPrimary
+                    },
+                    modifier = Modifier.size(18.dp)
+                )
+                if (moodFiltersActiveCount > 0) {
+                    Text(
+                        text = moodFiltersActiveCount.toString(),
+                        style = androidx.tv.material3.MaterialTheme.typography.labelMedium,
+                        color = NuvioTheme.colors.Secondary
+                    )
+                }
             }
         }
 
@@ -1504,8 +1854,1390 @@ private fun SingleSearchResultsGrid(
 }
 
 /** Non-focusable ghost poster shown while more search results are on the way. */
+@OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-private fun GhostPosterCard(posterCardStyle: PosterCardStyle, shimmerBrush: Brush) {
+private fun MoodToolbar(
+    chips: List<MoodChip>,
+    discovery: Float,
+    resultCount: Int,
+    semanticQuery: String,
+    startPadding: Dp,
+    onRemoveChip: (MoodChip) -> Unit,
+    onDiscoveryChange: (Float) -> Unit,
+    firstFocusRequester: FocusRequester,
+    resultsFocusRequester: FocusRequester,
+    onUpToSearch: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            // Con la tastiera visibile il pannello sinistro copre già il rail;
+            // quando il pannello collassa la striscia deve arretrare della stessa
+            // clearance della griglia, altrimenti le etichette finiscono sotto
+            // la sidebar (prima si vedeva solo la "a" di "Scoperta").
+            .padding(start = startPadding, end = NuvioTheme.spacing.lg)
+            .padding(bottom = NuvioTheme.spacing.xs),
+        verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm)
+        ) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState())
+                    .onPreviewKeyEvent { event ->
+                        // Prima riga della striscia: su torna al campo di ricerca.
+                        if (event.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_UP &&
+                            event.nativeKeyEvent.action == KeyEvent.ACTION_DOWN
+                        ) {
+                            onUpToSearch()
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                chips.forEachIndexed { index, chip ->
+                    Button(
+                        onClick = { onRemoveChip(chip) },
+                        modifier = if (index == 0) {
+                            Modifier.focusRequester(firstFocusRequester)
+                        } else {
+                            Modifier
+                        },
+                        colors = ButtonDefaults.colors(
+                            containerColor = NuvioTheme.colors.BackgroundCard,
+                            contentColor = NuvioTheme.colors.TextPrimary,
+                            focusedContainerColor = NuvioTheme.colors.FocusBackground,
+                            focusedContentColor = NuvioTheme.colors.Primary
+                        ),
+                        shape = ButtonDefaults.shape(RoundedCornerShape(NuvioTheme.radii.sm))
+                    ) {
+                        Text(
+                            text = "${chip.label}: ${chip.display}  ✕",
+                            style = androidx.tv.material3.MaterialTheme.typography.labelMedium,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+            Text(
+                text = stringResource(R.string.search_mood_count, resultCount),
+                style = androidx.tv.material3.MaterialTheme.typography.labelMedium,
+                color = NuvioTheme.colors.TextSecondary
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm)
+        ) {
+            Text(
+                text = stringResource(R.string.search_mood_discovery),
+                style = androidx.tv.material3.MaterialTheme.typography.labelMedium,
+                color = NuvioTheme.colors.TextSecondary
+            )
+            Text(
+                text = stringResource(R.string.search_mood_discovery_popular),
+                style = androidx.tv.material3.MaterialTheme.typography.labelSmall,
+                color = NuvioTheme.colors.TextTertiary
+            )
+            Slider(
+                value = discovery,
+                onValueChange = onDiscoveryChange,
+                valueRange = 0f..1f,
+                steps = 9,
+                modifier = Modifier
+                    .width(200.dp)
+                    .then(
+                        if (chips.isEmpty()) {
+                            Modifier.focusRequester(firstFocusRequester)
+                        } else {
+                            Modifier
+                        }
+                    )
+                    .focusProperties { down = resultsFocusRequester }
+                    .onPreviewKeyEvent { event ->
+                        if (event.nativeKeyEvent.action != KeyEvent.ACTION_DOWN) {
+                            return@onPreviewKeyEvent false
+                        }
+                        when (event.nativeKeyEvent.keyCode) {
+                            // Senza chip la prima riga è questa: su torna al campo.
+                            KeyEvent.KEYCODE_DPAD_UP -> {
+                                if (chips.isEmpty()) {
+                                    onUpToSearch()
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            // Il componente Slider TV consuma il DOWN per decrementare
+                            // il valore, quindi il focusProperties non entrerebbe mai in
+                            // gioco: intercettiamo il tasto in preview e spostiamo il
+                            // focus sui risultati (o su Riprova, se la griglia è in errore).
+                            KeyEvent.KEYCODE_DPAD_DOWN -> {
+                                runCatching { resultsFocusRequester.requestFocus() }
+                                true
+                            }
+                            else -> false
+                        }
+                    }
+            )
+            Text(
+                text = stringResource(R.string.search_mood_discovery_hidden),
+                style = androidx.tv.material3.MaterialTheme.typography.labelSmall,
+                color = NuvioTheme.colors.TextTertiary
+            )
+            if (semanticQuery.isNotBlank()) {
+                Text(
+                    text = stringResource(R.string.search_mood_semantic, semanticQuery),
+                    style = androidx.tv.material3.MaterialTheme.typography.labelSmall,
+                    color = NuvioTheme.colors.TextTertiary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+            } else {
+                Spacer(modifier = Modifier.weight(1f))
+            }
+        }
+    }
+}
+
+private enum class MoodFilterCategory(
+    val titleRes: Int,
+    val icon: ImageVector
+) {
+    TYPE(R.string.search_mood_filter_type, Icons.Default.Tune),
+    GENRES(R.string.search_mood_filter_genres, Icons.Default.Category),
+    YEARS(R.string.search_mood_filter_years, Icons.Default.CalendarMonth),
+    RUNTIME(R.string.search_mood_filter_runtime, Icons.Default.Schedule),
+    PROVIDERS(R.string.search_mood_filter_providers, Icons.Default.Tv),
+    STATUS(R.string.search_mood_filter_status, Icons.Default.PlayCircleOutline),
+    COUNTRY(R.string.search_mood_filter_country, Icons.Default.Public),
+    CAST(R.string.search_mood_filter_cast, Icons.Default.Person),
+    EXCLUDE(R.string.search_mood_filter_exclude, Icons.Default.Block);
+
+    val hintRes: Int
+        get() = when (this) {
+            TYPE -> R.string.search_mood_filter_type_hint
+            GENRES -> R.string.search_mood_filter_genres_hint
+            YEARS -> R.string.search_mood_filter_years_hint
+            RUNTIME -> R.string.search_mood_filter_runtime_hint
+            PROVIDERS -> R.string.search_mood_filter_providers_hint
+            STATUS -> R.string.search_mood_filter_status_hint
+            COUNTRY -> R.string.search_mood_filter_country_hint
+            CAST -> R.string.search_mood_filter_cast_note
+            EXCLUDE -> R.string.search_mood_filter_exclude_hint
+        }
+}
+
+private fun MoodFilters.countFor(category: MoodFilterCategory): Int = when (category) {
+    MoodFilterCategory.TYPE -> mediaTypes.size
+    MoodFilterCategory.GENRES -> genres.size
+    MoodFilterCategory.YEARS -> if (yearMin != null || yearMax != null) 1 else 0
+    MoodFilterCategory.RUNTIME -> if (runtimeMin != null || runtimeMax != null) 1 else 0
+    MoodFilterCategory.PROVIDERS -> providers.size
+    MoodFilterCategory.STATUS -> seriesStatus.size
+    MoodFilterCategory.COUNTRY -> if (country.isNullOrBlank()) 0 else 1
+    MoodFilterCategory.CAST -> cast.size
+    MoodFilterCategory.EXCLUDE -> excludeTags.size
+}
+
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+private fun MoodFilterChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var focused by remember { mutableStateOf(false) }
+    val chipShape = RoundedCornerShape(NuvioTheme.radii.full)
+    FilterChip(
+        selected = selected,
+        onClick = onClick,
+        modifier = modifier.onFocusChanged { focused = it.isFocused },
+        colors = FilterChipDefaults.colors(
+            containerColor = NuvioTheme.colors.BackgroundCard,
+            focusedContainerColor = NuvioTheme.colors.Secondary,
+            selectedContainerColor = NuvioTheme.colors.Secondary,
+            focusedSelectedContainerColor = NuvioTheme.colors.Secondary,
+            contentColor = NuvioTheme.colors.TextSecondary,
+            focusedContentColor = NuvioTheme.colors.OnSecondary,
+            selectedContentColor = NuvioTheme.colors.OnSecondary,
+            focusedSelectedContentColor = NuvioTheme.colors.OnSecondary
+        ),
+        border = FilterChipDefaults.border(
+            border = Border(
+                border = BorderStroke(NuvioTheme.spacing.hairline, NuvioTheme.colors.Border),
+                shape = chipShape
+            ),
+            focusedBorder = Border(
+                border = BorderStroke(NuvioTheme.spacing.xxs, NuvioTheme.colors.FocusRing),
+                shape = chipShape
+            ),
+            selectedBorder = Border(
+                border = BorderStroke(NuvioTheme.spacing.hairline, NuvioTheme.colors.Secondary),
+                shape = chipShape
+            ),
+            focusedSelectedBorder = Border(
+                border = BorderStroke(NuvioTheme.spacing.xxs, NuvioTheme.colors.FocusRing),
+                shape = chipShape
+            )
+        ),
+        shape = FilterChipDefaults.shape(shape = chipShape)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            if (selected) {
+                Icon(
+                    imageVector = Icons.Default.Check,
+                    contentDescription = null,
+                    tint = if (focused || selected) {
+                        NuvioTheme.colors.OnSecondary
+                    } else {
+                        NuvioTheme.colors.TextSecondary
+                    },
+                    modifier = Modifier.size(14.dp)
+                )
+            }
+            Text(
+                text = label,
+                style = androidx.tv.material3.MaterialTheme.typography.labelLarge,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+private fun MoodTypeChoiceCard(
+    label: String,
+    icon: ImageVector,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(NuvioTheme.radii.lg)
+    Box(
+        modifier = modifier
+            .height(96.dp)
+            .onFocusChanged { focused = it.isFocused }
+    ) {
+        Card(
+            onClick = onClick,
+            modifier = Modifier.fillMaxSize(),
+            colors = CardDefaults.colors(
+                containerColor = if (selected) {
+                    NuvioTheme.colors.Secondary.copy(alpha = 0.12f)
+                } else {
+                    NuvioTheme.colors.BackgroundCard
+                },
+                focusedContainerColor = NuvioTheme.colors.FocusBackground
+            ),
+            border = CardDefaults.border(
+                border = if (selected) {
+                    Border(
+                        border = BorderStroke(
+                            NuvioTheme.spacing.hairline,
+                            NuvioTheme.colors.Secondary.copy(alpha = 0.55f)
+                        ),
+                        shape = shape
+                    )
+                } else {
+                    Border(
+                        border = BorderStroke(
+                            NuvioTheme.spacing.hairline,
+                            NuvioTheme.colors.Border.copy(alpha = 0.7f)
+                        ),
+                        shape = shape
+                    )
+                },
+                focusedBorder = Border(
+                    border = BorderStroke(NuvioTheme.spacing.xxs, NuvioTheme.colors.FocusRing),
+                    shape = shape
+                )
+            ),
+            shape = CardDefaults.shape(shape),
+            scale = CardDefaults.scale(focusedScale = 1f, pressedScale = 1f)
+        ) {
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(NuvioTheme.radii.full))
+                        .background(
+                            if (selected || focused) {
+                                NuvioTheme.colors.Secondary.copy(alpha = 0.14f)
+                            } else {
+                                NuvioTheme.colors.BackgroundElevated
+                            }
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = when {
+                            focused -> NuvioTheme.colors.TextPrimary
+                            selected -> NuvioTheme.colors.Secondary
+                            else -> NuvioTheme.colors.TextSecondary
+                        },
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.height(NuvioTheme.spacing.sm))
+                Text(
+                    text = label,
+                    style = androidx.tv.material3.MaterialTheme.typography.labelLarge,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    color = when {
+                        focused -> NuvioTheme.colors.TextPrimary
+                        selected -> NuvioTheme.colors.TextPrimary
+                        else -> NuvioTheme.colors.TextSecondary
+                    },
+                    maxLines = 1
+                )
+            }
+        }
+        if (selected) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(NuvioTheme.spacing.sm)
+                    .size(20.dp)
+                    .clip(RoundedCornerShape(NuvioTheme.radii.full))
+                    .background(NuvioTheme.colors.Secondary),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Check,
+                    contentDescription = null,
+                    tint = NuvioTheme.colors.OnSecondary,
+                    modifier = Modifier.size(13.dp)
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+private fun MoodFilterRailItem(
+    category: MoodFilterCategory,
+    count: Int,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(NuvioTheme.radii.md)
+    Card(
+        onClick = onClick,
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 32.dp)
+            .onFocusChanged { focused = it.isFocused },
+        colors = CardDefaults.colors(
+            containerColor = if (selected) {
+                NuvioTheme.colors.Secondary.copy(alpha = 0.12f)
+            } else {
+                Color.Transparent
+            },
+            focusedContainerColor = NuvioTheme.colors.FocusBackground
+        ),
+        border = CardDefaults.border(
+            border = if (selected) {
+                Border(
+                    border = BorderStroke(
+                        NuvioTheme.spacing.hairline,
+                        NuvioTheme.colors.Secondary.copy(alpha = 0.35f)
+                    ),
+                    shape = shape
+                )
+            } else {
+                Border.None
+            },
+            focusedBorder = Border(
+                border = BorderStroke(NuvioTheme.spacing.xxs, NuvioTheme.colors.FocusRing),
+                shape = shape
+            )
+        ),
+        shape = CardDefaults.shape(shape),
+        scale = CardDefaults.scale(focusedScale = 1f, pressedScale = 1f)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = NuvioTheme.spacing.sm, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(3.dp)
+                    .height(15.dp)
+                    .clip(RoundedCornerShape(NuvioTheme.radii.full))
+                    .background(if (selected) NuvioTheme.colors.Secondary else Color.Transparent)
+            )
+            Spacer(modifier = Modifier.width(NuvioTheme.spacing.sm))
+            Icon(
+                imageVector = category.icon,
+                contentDescription = null,
+                tint = when {
+                    focused -> NuvioTheme.colors.TextPrimary
+                    selected -> NuvioTheme.colors.Secondary
+                    else -> NuvioTheme.colors.TextSecondary
+                },
+                modifier = Modifier.size(15.dp)
+            )
+            Spacer(modifier = Modifier.width(NuvioTheme.spacing.sm))
+            Text(
+                text = stringResource(category.titleRes),
+                style = androidx.tv.material3.MaterialTheme.typography.bodyMedium,
+                fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                color = if (focused || selected) {
+                    NuvioTheme.colors.TextPrimary
+                } else {
+                    NuvioTheme.colors.TextSecondary
+                },
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            if (count > 0) {
+                Spacer(modifier = Modifier.width(NuvioTheme.spacing.xs))
+                Box(
+                    modifier = Modifier
+                        .heightIn(min = 19.dp)
+                        .widthIn(min = 21.dp)
+                        .clip(RoundedCornerShape(NuvioTheme.radii.full))
+                        .background(
+                            if (focused) {
+                                NuvioTheme.colors.Secondary
+                            } else {
+                                NuvioTheme.colors.Secondary.copy(alpha = 0.16f)
+                            }
+                        )
+                        .padding(horizontal = 6.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = count.toString(),
+                        style = androidx.tv.material3.MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (focused) {
+                            NuvioTheme.colors.OnSecondary
+                        } else {
+                            NuvioTheme.colors.Secondary
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+private data class MoodRangePreset(val min: Int?, val max: Int?, val labelRes: Int)
+
+private val MOOD_RUNTIME_PRESETS = listOf(
+    MoodRangePreset(null, 90, R.string.search_mood_runtime_short),
+    MoodRangePreset(90, 120, R.string.search_mood_runtime_medium),
+    MoodRangePreset(120, 150, R.string.search_mood_runtime_long),
+    MoodRangePreset(150, null, R.string.search_mood_runtime_very_long)
+)
+
+private val MOOD_YEAR_PRESETS = listOf(
+    MoodRangePreset(2020, null, R.string.search_mood_years_2020),
+    MoodRangePreset(2010, 2019, R.string.search_mood_years_2010),
+    MoodRangePreset(2000, 2009, R.string.search_mood_years_2000),
+    MoodRangePreset(1990, 1999, R.string.search_mood_years_1990)
+)
+
+private val MOOD_GENRES = listOf(
+    "Azione", "Avventura", "Animazione", "Commedia", "Crime", "Documentario",
+    "Dramma", "Famiglia", "Fantasy", "Guerra", "Horror", "Mistero", "Musica",
+    "Romantico", "Fantascienza", "Storia", "Thriller", "Western"
+)
+
+private val MOOD_PROVIDERS = listOf(
+    "netflix" to "Netflix",
+    "amazon prime video" to "Prime Video",
+    "disney plus" to "Disney+",
+    "now tv" to "NOW",
+    "rai play" to "RaiPlay",
+    "mediaset infinity" to "Infinity",
+    "apple tv plus" to "Apple TV+",
+    "paramount plus" to "Paramount+",
+    "max" to "Max",
+    "crunchyroll" to "Crunchyroll",
+    "timvision" to "TIMVISION"
+)
+
+private val MOOD_STATUSES = listOf(
+    "Returning Series" to R.string.search_mood_status_ongoing,
+    "Ended" to R.string.search_mood_status_ended,
+    "In Production" to R.string.search_mood_status_production
+)
+
+private val MOOD_COUNTRIES = listOf(
+    "IT" to R.string.search_mood_country_it,
+    "US" to R.string.search_mood_country_us,
+    "GB" to R.string.search_mood_country_gb,
+    "FR" to R.string.search_mood_country_fr,
+    "DE" to R.string.search_mood_country_de,
+    "ES" to R.string.search_mood_country_es
+)
+
+private val MOOD_EXCLUDES = listOf(
+    "violenza" to R.string.search_mood_exclude_violence,
+    "sesso" to R.string.search_mood_exclude_sex,
+    "droga" to R.string.search_mood_exclude_drugs
+)
+
+private fun toggleValue(values: List<String>, value: String): List<String> =
+    if (value in values) values - value else values + value
+
+@OptIn(ExperimentalTvMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+private fun MoodFiltersDialog(
+    initialFilters: MoodFilters,
+    onDismiss: () -> Unit,
+    onApply: (MoodFilters) -> Unit
+) {
+    var draft by remember(initialFilters) { mutableStateOf(initialFilters) }
+    var castText by remember(initialFilters) {
+        mutableStateOf(initialFilters.cast.joinToString(", "))
+    }
+    var selectedCategoryName by rememberSaveable { mutableStateOf(MoodFilterCategory.TYPE.name) }
+    val selectedCategory = MoodFilterCategory.entries
+        .firstOrNull { it.name == selectedCategoryName }
+        ?: MoodFilterCategory.TYPE
+    val firstSectionFocus = remember { FocusRequester() }
+    val contentFirstFocus = remember { FocusRequester() }
+    val contentScrollState = rememberScrollState()
+    val bodyHeight = (LocalConfiguration.current.screenHeightDp.dp - 210.dp)
+        .coerceIn(240.dp, 330.dp)
+    val activeCount = draft.activeCount
+
+    LaunchedEffect(Unit) {
+        delay(120)
+        runCatching { firstSectionFocus.requestFocus() }
+    }
+    LaunchedEffect(selectedCategory) {
+        contentScrollState.scrollTo(0)
+    }
+
+    NuvioDialog(
+        onDismiss = onDismiss,
+        title = "",
+        width = 860.dp,
+        usePlatformDefaultWidth = false,
+        containerBrush = Brush.verticalGradient(
+            listOf(NuvioTheme.colors.BackgroundElevated, NuvioTheme.colors.Background)
+        ),
+        containerBorderColor = NuvioTheme.colors.Border.copy(alpha = 0.85f),
+        contentPadding = NuvioTheme.spacing.lg,
+        contentSpacing = NuvioTheme.spacing.sm,
+        backgroundContent = {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(190.dp)
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(
+                                NuvioTheme.colors.Secondary.copy(alpha = 0.07f),
+                                Color.Transparent
+                            )
+                        )
+                    )
+            )
+        },
+        header = { MoodFiltersHeader(activeCount = activeCount) }
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(bodyHeight)
+        ) {
+            Column(
+                modifier = Modifier
+                    .width(236.dp)
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(NuvioTheme.radii.lg))
+                    .background(NuvioTheme.colors.BackgroundCard.copy(alpha = 0.55f))
+                    .border(
+                        width = NuvioTheme.spacing.hairline,
+                        color = NuvioTheme.colors.Border.copy(alpha = 0.7f),
+                        shape = RoundedCornerShape(NuvioTheme.radii.lg)
+                    )
+                    .padding(vertical = 6.dp, horizontal = 6.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xxs)
+            ) {
+                MoodFilterCategory.entries.forEach { category ->
+                    MoodFilterRailItem(
+                        category = category,
+                        count = draft.countFor(category),
+                        selected = category == selectedCategory,
+                        onClick = { selectedCategoryName = category.name },
+                        modifier = Modifier
+                            .then(
+                                if (category == MoodFilterCategory.TYPE) {
+                                    Modifier.focusRequester(firstSectionFocus)
+                                } else {
+                                    Modifier
+                                }
+                            )
+                            .focusProperties { right = contentFirstFocus }
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.width(NuvioTheme.spacing.lg))
+            Box(
+                modifier = Modifier
+                    .width(NuvioTheme.spacing.hairline)
+                    .fillMaxHeight()
+                    .background(NuvioTheme.colors.Border.copy(alpha = 0.55f))
+            )
+            Spacer(modifier = Modifier.width(NuvioTheme.spacing.lg))
+
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .verticalScroll(contentScrollState)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(NuvioTheme.radii.md))
+                            .background(NuvioTheme.colors.Secondary.copy(alpha = 0.10f))
+                            .border(
+                                width = NuvioTheme.spacing.hairline,
+                                color = NuvioTheme.colors.Secondary.copy(alpha = 0.22f),
+                                shape = RoundedCornerShape(NuvioTheme.radii.md)
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = selectedCategory.icon,
+                            contentDescription = null,
+                            tint = NuvioTheme.colors.Secondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(NuvioTheme.spacing.md))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(selectedCategory.titleRes),
+                            style = androidx.tv.material3.MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = NuvioTheme.colors.TextPrimary
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = stringResource(selectedCategory.hintRes),
+                            style = androidx.tv.material3.MaterialTheme.typography.bodySmall,
+                            color = NuvioTheme.colors.TextSecondary
+                        )
+                    }
+                    val sectionCount = draft.countFor(selectedCategory)
+                    if (sectionCount > 0) {
+                        Spacer(modifier = Modifier.width(NuvioTheme.spacing.sm))
+                        Box(
+                            modifier = Modifier
+                                .heightIn(min = 24.dp)
+                                .widthIn(min = 26.dp)
+                                .clip(RoundedCornerShape(NuvioTheme.radii.full))
+                                .background(NuvioTheme.colors.Secondary)
+                                .padding(horizontal = NuvioTheme.spacing.sm),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = sectionCount.toString(),
+                                style = androidx.tv.material3.MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = NuvioTheme.colors.OnSecondary
+                            )
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(NuvioTheme.spacing.lg))
+
+                when (selectedCategory) {
+                    MoodFilterCategory.TYPE -> {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.md)
+                        ) {
+                            MoodTypeChoiceCard(
+                                label = stringResource(R.string.search_mood_filter_all),
+                                icon = Icons.Default.Tune,
+                                selected = draft.mediaTypes.isEmpty(),
+                                onClick = { draft = draft.copy(mediaTypes = emptyList()) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .focusRequester(contentFirstFocus)
+                            )
+                            MoodTypeChoiceCard(
+                                label = stringResource(R.string.search_mood_filter_movies),
+                                icon = Icons.Default.Movie,
+                                selected = draft.mediaTypes == listOf("movie"),
+                                onClick = { draft = draft.copy(mediaTypes = listOf("movie")) },
+                                modifier = Modifier.weight(1f)
+                            )
+                            MoodTypeChoiceCard(
+                                label = stringResource(R.string.search_mood_filter_series),
+                                icon = Icons.Default.Tv,
+                                selected = draft.mediaTypes == listOf("tv"),
+                                onClick = { draft = draft.copy(mediaTypes = listOf("tv")) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+
+                    MoodFilterCategory.GENRES -> {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs),
+                            verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs)
+                        ) {
+                            MOOD_GENRES.forEachIndexed { index, genre ->
+                                MoodFilterChip(
+                                    label = genre,
+                                    selected = genre in draft.genres,
+                                    onClick = {
+                                        draft = draft.copy(genres = toggleValue(draft.genres, genre))
+                                    },
+                                    modifier = if (index == 0) {
+                                        Modifier.focusRequester(contentFirstFocus)
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    MoodFilterCategory.YEARS -> {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs),
+                            verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs)
+                        ) {
+                            MOOD_YEAR_PRESETS.forEachIndexed { index, preset ->
+                                val selected =
+                                    draft.yearMin == preset.min && draft.yearMax == preset.max
+                                MoodFilterChip(
+                                    label = stringResource(preset.labelRes),
+                                    selected = selected,
+                                    onClick = {
+                                        draft = if (selected) {
+                                            draft.copy(yearMin = null, yearMax = null)
+                                        } else {
+                                            draft.copy(yearMin = preset.min, yearMax = preset.max)
+                                        }
+                                    },
+                                    modifier = if (index == 0) {
+                                        Modifier.focusRequester(contentFirstFocus)
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    MoodFilterCategory.RUNTIME -> {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs),
+                            verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs)
+                        ) {
+                            MOOD_RUNTIME_PRESETS.forEachIndexed { index, preset ->
+                                val selected =
+                                    draft.runtimeMin == preset.min && draft.runtimeMax == preset.max
+                                MoodFilterChip(
+                                    label = stringResource(preset.labelRes),
+                                    selected = selected,
+                                    onClick = {
+                                        draft = if (selected) {
+                                            draft.copy(runtimeMin = null, runtimeMax = null)
+                                        } else {
+                                            draft.copy(
+                                                runtimeMin = preset.min,
+                                                runtimeMax = preset.max
+                                            )
+                                        }
+                                    },
+                                    modifier = if (index == 0) {
+                                        Modifier.focusRequester(contentFirstFocus)
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    MoodFilterCategory.PROVIDERS -> {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs),
+                            verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs)
+                        ) {
+                            MOOD_PROVIDERS.forEachIndexed { index, (value, label) ->
+                                MoodFilterChip(
+                                    label = label,
+                                    selected = value in draft.providers,
+                                    onClick = {
+                                        draft = draft.copy(
+                                            providers = toggleValue(draft.providers, value)
+                                        )
+                                    },
+                                    modifier = if (index == 0) {
+                                        Modifier.focusRequester(contentFirstFocus)
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    MoodFilterCategory.STATUS -> {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs),
+                            verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs)
+                        ) {
+                            MOOD_STATUSES.forEachIndexed { index, (value, labelRes) ->
+                                MoodFilterChip(
+                                    label = stringResource(labelRes),
+                                    selected = value in draft.seriesStatus,
+                                    onClick = {
+                                        draft = draft.copy(
+                                            seriesStatus = toggleValue(draft.seriesStatus, value)
+                                        )
+                                    },
+                                    modifier = if (index == 0) {
+                                        Modifier.focusRequester(contentFirstFocus)
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    MoodFilterCategory.COUNTRY -> {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs),
+                            verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs)
+                        ) {
+                            MOOD_COUNTRIES.forEachIndexed { index, (value, labelRes) ->
+                                MoodFilterChip(
+                                    label = stringResource(labelRes),
+                                    selected = draft.country == value,
+                                    onClick = {
+                                        draft = draft.copy(
+                                            country = if (draft.country == value) null else value
+                                        )
+                                    },
+                                    modifier = if (index == 0) {
+                                        Modifier.focusRequester(contentFirstFocus)
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    MoodFilterCategory.CAST -> {
+                        var castFocused by remember { mutableStateOf(false) }
+                        val fieldShape = RoundedCornerShape(NuvioTheme.radii.md)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 52.dp)
+                                .background(NuvioTheme.colors.Field, fieldShape)
+                                .border(
+                                    width = if (castFocused) {
+                                        NuvioTheme.spacing.xxs
+                                    } else {
+                                        NuvioTheme.spacing.hairline
+                                    },
+                                    color = if (castFocused) {
+                                        NuvioTheme.colors.FocusRing
+                                    } else {
+                                        NuvioTheme.colors.Border
+                                    },
+                                    shape = fieldShape
+                                )
+                                .padding(
+                                    horizontal = NuvioTheme.spacing.lg,
+                                    vertical = NuvioTheme.spacing.md
+                                ),
+                            contentAlignment = Alignment.CenterStart
+                        ) {
+                            if (castText.isBlank()) {
+                                Text(
+                                    text = stringResource(R.string.search_mood_filter_cast_hint),
+                                    style = androidx.tv.material3.MaterialTheme.typography.bodyMedium,
+                                    color = NuvioTheme.colors.TextTertiary
+                                )
+                            }
+                            BasicTextField(
+                                value = castText,
+                                onValueChange = { value ->
+                                    castText = value
+                                    draft = draft.copy(
+                                        cast = value.split(",")
+                                            .map { it.trim() }
+                                            .filter { it.isNotEmpty() }
+                                    )
+                                },
+                                singleLine = true,
+                                textStyle = TextStyle(
+                                    color = NuvioTheme.colors.TextPrimary,
+                                    fontSize = 16.sp
+                                ),
+                                cursorBrush = SolidColor(NuvioTheme.colors.Secondary),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .focusRequester(contentFirstFocus)
+                                    .onFocusChanged { castFocused = it.isFocused }
+                            )
+                        }
+                    }
+
+                    MoodFilterCategory.EXCLUDE -> {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs),
+                            verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs)
+                        ) {
+                            MOOD_EXCLUDES.forEachIndexed { index, (value, labelRes) ->
+                                MoodFilterChip(
+                                    label = stringResource(labelRes),
+                                    selected = value in draft.excludeTags,
+                                    onClick = {
+                                        draft = draft.copy(
+                                            excludeTags = toggleValue(draft.excludeTags, value)
+                                        )
+                                    },
+                                    modifier = if (index == 0) {
+                                        Modifier.focusRequester(contentFirstFocus)
+                                    } else {
+                                        Modifier
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(NuvioTheme.spacing.hairline)
+                .background(NuvioTheme.colors.Border.copy(alpha = 0.6f))
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm)
+        ) {
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(RoundedCornerShape(NuvioTheme.radii.full))
+                        .background(
+                            if (activeCount > 0) {
+                                NuvioTheme.colors.Secondary
+                            } else {
+                                NuvioTheme.colors.TextTertiary
+                            }
+                        )
+                )
+                Spacer(modifier = Modifier.width(NuvioTheme.spacing.sm))
+                Text(
+                    text = if (activeCount == 0) {
+                        stringResource(R.string.search_mood_filters_summary_empty)
+                    } else {
+                        pluralStringResource(
+                            R.plurals.search_mood_filters_summary_plural,
+                            activeCount,
+                            activeCount
+                        )
+                    },
+                    style = androidx.tv.material3.MaterialTheme.typography.bodyMedium,
+                    color = if (activeCount > 0) {
+                        NuvioTheme.colors.TextPrimary
+                    } else {
+                        NuvioTheme.colors.TextSecondary
+                    }
+                )
+            }
+            MoodFilterFooterButton(
+                label = stringResource(R.string.search_mood_filter_reset),
+                enabled = activeCount > 0,
+                onClick = {
+                    draft = MoodFilters()
+                    castText = ""
+                }
+            )
+            MoodFilterFooterButton(
+                label = stringResource(R.string.search_mood_filter_close),
+                onClick = onDismiss
+            )
+            MoodFilterFooterButton(
+                label = stringResource(R.string.search_mood_filter_apply),
+                primary = true,
+                leadingIcon = Icons.Default.Check,
+                onClick = { onApply(draft) }
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+private fun MoodFiltersHeader(activeCount: Int) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(48.dp)
+                .clip(RoundedCornerShape(NuvioTheme.radii.lg))
+                .background(NuvioTheme.colors.Secondary.copy(alpha = 0.10f))
+                .border(
+                    width = NuvioTheme.spacing.hairline,
+                    color = NuvioTheme.colors.Secondary.copy(alpha = 0.26f),
+                    shape = RoundedCornerShape(NuvioTheme.radii.lg)
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Default.Tune,
+                contentDescription = null,
+                tint = NuvioTheme.colors.Secondary,
+                modifier = Modifier.size(24.dp)
+            )
+        }
+        Spacer(modifier = Modifier.width(NuvioTheme.spacing.md))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = stringResource(R.string.search_mood_filters_title),
+                style = androidx.tv.material3.MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = NuvioTheme.colors.TextPrimary
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = stringResource(R.string.search_mood_filters_subtitle),
+                style = androidx.tv.material3.MaterialTheme.typography.bodySmall,
+                color = NuvioTheme.colors.TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        if (activeCount > 0) {
+            Spacer(modifier = Modifier.width(NuvioTheme.spacing.md))
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(NuvioTheme.radii.full))
+                    .background(NuvioTheme.colors.Secondary.copy(alpha = 0.10f))
+                    .border(
+                        width = NuvioTheme.spacing.hairline,
+                        color = NuvioTheme.colors.Secondary.copy(alpha = 0.30f),
+                        shape = RoundedCornerShape(NuvioTheme.radii.full)
+                    )
+                    .padding(horizontal = NuvioTheme.spacing.md, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(RoundedCornerShape(NuvioTheme.radii.full))
+                        .background(NuvioTheme.colors.Secondary)
+                )
+                Spacer(modifier = Modifier.width(NuvioTheme.spacing.sm))
+                Text(
+                    text = pluralStringResource(
+                        R.plurals.search_mood_filters_summary_plural,
+                        activeCount,
+                        activeCount
+                    ),
+                    style = androidx.tv.material3.MaterialTheme.typography.labelMedium,
+                    color = NuvioTheme.colors.TextPrimary
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+private fun MoodFilterFooterButton(
+    label: String,
+    onClick: () -> Unit,
+    primary: Boolean = false,
+    enabled: Boolean = true,
+    leadingIcon: ImageVector? = null
+) {
+    val shape = RoundedCornerShape(NuvioTheme.radii.md)
+    val contentColor = if (primary) {
+        NuvioTheme.colors.OnSecondary
+    } else {
+        NuvioTheme.colors.TextPrimary
+    }
+    Button(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = Modifier
+            .height(42.dp)
+            .widthIn(min = if (primary) 132.dp else 104.dp),
+        colors = ButtonDefaults.colors(
+            containerColor = if (primary) {
+                NuvioTheme.colors.Secondary
+            } else {
+                NuvioTheme.colors.BackgroundCard
+            },
+            contentColor = contentColor,
+            focusedContainerColor = if (primary) {
+                NuvioTheme.colors.Secondary
+            } else {
+                NuvioTheme.colors.FocusBackground
+            },
+            focusedContentColor = if (primary) {
+                NuvioTheme.colors.OnSecondary
+            } else {
+                NuvioTheme.colors.Primary
+            },
+            disabledContainerColor = NuvioTheme.colors.DisabledContainer,
+            disabledContentColor = NuvioTheme.colors.DisabledContent
+        ),
+        border = ButtonDefaults.border(
+            border = Border(
+                border = BorderStroke(
+                    NuvioTheme.spacing.hairline,
+                    if (primary) {
+                        Color.Transparent
+                    } else {
+                        NuvioTheme.colors.Border.copy(alpha = 0.8f)
+                    }
+                ),
+                shape = shape
+            ),
+            focusedBorder = Border(
+                border = BorderStroke(NuvioTheme.spacing.xxs, NuvioTheme.colors.FocusRing),
+                shape = shape
+            ),
+            disabledBorder = Border(
+                border = BorderStroke(NuvioTheme.spacing.hairline, NuvioTheme.colors.DisabledBorder),
+                shape = shape
+            )
+        ),
+        shape = ButtonDefaults.shape(shape),
+        contentPadding = PaddingValues(horizontal = NuvioTheme.spacing.lg)
+    ) {
+        if (leadingIcon != null) {
+            Icon(
+                imageVector = leadingIcon,
+                contentDescription = null,
+                tint = contentColor,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(modifier = Modifier.width(NuvioTheme.spacing.sm))
+        }
+        Text(
+            text = label,
+            style = androidx.tv.material3.MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold
+        )
+    }
+}
+
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+private fun MoodFeedbackDialog(
+    result: MoodResult,
+    onAction: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val firstActionFocus = remember { FocusRequester() }
+    LaunchedEffect(result.id) {
+        delay(120)
+        runCatching { firstActionFocus.requestFocus() }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(min = 420.dp, max = 560.dp)
+                .background(
+                    color = NuvioTheme.colors.BackgroundElevated,
+                    shape = RoundedCornerShape(NuvioTheme.radii.lg)
+                )
+                .border(
+                    width = NuvioTheme.spacing.hairline,
+                    color = NuvioTheme.colors.Border,
+                    shape = RoundedCornerShape(NuvioTheme.radii.lg)
+                )
+                .padding(NuvioTheme.spacing.xl),
+            verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm)
+        ) {
+            Text(
+                text = result.title,
+                style = androidx.tv.material3.MaterialTheme.typography.titleLarge,
+                color = NuvioTheme.colors.TextPrimary
+            )
+            if (result.reason.isNotBlank()) {
+                Text(
+                    text = stringResource(R.string.search_mood_reason, result.reason),
+                    style = androidx.tv.material3.MaterialTheme.typography.bodyMedium,
+                    color = NuvioTheme.colors.TextSecondary
+                )
+            }
+            Text(
+                text = stringResource(R.string.search_mood_feedback_title),
+                style = androidx.tv.material3.MaterialTheme.typography.labelLarge,
+                color = NuvioTheme.colors.TextTertiary
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs)
+            ) {
+                MoodFeedbackButton(
+                    label = stringResource(R.string.search_mood_feedback_like),
+                    modifier = Modifier
+                        .weight(1f)
+                        .focusRequester(firstActionFocus),
+                    onClick = { onAction("liked") }
+                )
+                MoodFeedbackButton(
+                    label = stringResource(R.string.search_mood_feedback_dislike),
+                    modifier = Modifier.weight(1f),
+                    onClick = { onAction("disliked") }
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs)
+            ) {
+                MoodFeedbackButton(
+                    label = stringResource(R.string.search_mood_feedback_skip),
+                    modifier = Modifier.weight(1f),
+                    onClick = { onAction("skipped") }
+                )
+                MoodFeedbackButton(
+                    label = stringResource(R.string.search_mood_feedback_seen),
+                    modifier = Modifier.weight(1f),
+                    onClick = { onAction("seen") }
+                )
+            }
+            Button(
+                onClick = onDismiss,
+                colors = ButtonDefaults.colors(
+                    containerColor = NuvioTheme.colors.BackgroundCard,
+                    contentColor = NuvioTheme.colors.TextPrimary,
+                    focusedContainerColor = NuvioTheme.colors.FocusBackground,
+                    focusedContentColor = NuvioTheme.colors.Primary
+                ),
+                shape = ButtonDefaults.shape(RoundedCornerShape(NuvioTheme.radii.sm)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(stringResource(R.string.search_mood_filter_close))
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalTvMaterial3Api::class)
+@Composable
+private fun MoodFeedbackButton(
+    label: String,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Button(
+        onClick = onClick,
+        colors = ButtonDefaults.colors(
+            containerColor = NuvioTheme.colors.BackgroundCard,
+            contentColor = NuvioTheme.colors.TextPrimary,
+            focusedContainerColor = NuvioTheme.colors.FocusBackground,
+            focusedContentColor = NuvioTheme.colors.Primary
+        ),
+        shape = ButtonDefaults.shape(RoundedCornerShape(NuvioTheme.radii.sm)),
+        modifier = modifier
+    ) {
+        Text(
+            text = label,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+/** Converte un risultato Ispirazione nella card usata dalla griglia di ricerca. */
+private fun MoodResult.toSearchGridEntry(): SearchGridEntry {
+    val id = detailId.ifBlank { "tmdb:$mediaType:$tmdbId" }
+    val isSeries = mediaType.equals("tv", ignoreCase = true) ||
+        mediaType.equals("series", ignoreCase = true)
+    return SearchGridEntry(
+        item = MetaPreview(
+            id = id,
+            type = if (isSeries) ContentType.SERIES else ContentType.MOVIE,
+            rawType = if (isSeries) "series" else "movie",
+            name = title,
+            poster = posterUrl,
+            posterShape = PosterShape.POSTER,
+            background = backdropUrl,
+            logo = null,
+            description = overview.takeIf { it.isNotBlank() },
+            releaseInfo = year?.toString(),
+            imdbRating = voteAverage.takeIf { it > 0.0 }?.toFloat(),
+            genres = genres,
+            runtime = (runtimeMinutes ?: episodeRuntimeMinutes)?.let { "$it min" },
+            status = status,
+            imdbId = imdbId
+        ),
+        addonBaseUrl = ""
+    )
+}
+
+@Composable
+private fun GhostPosterCard(
+    posterCardStyle: PosterCardStyle, shimmerBrush: Brush) {
     Box(
         modifier = Modifier
             .width(posterCardStyle.width)
