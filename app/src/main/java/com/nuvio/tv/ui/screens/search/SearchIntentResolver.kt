@@ -30,7 +30,10 @@ private const val MAX_INSPIRATION_TITLES = 8
 private const val MAX_RELATED_TITLES = 3
 private const val MAX_RELATED_CANDIDATES = 8
 private const val MAX_RELATED_COMPANIES = 4
+private const val MAX_RECOMMENDED_RELATED = 3
+private const val MAX_MOVIE_RELATED_CANDIDATES = 3
 private const val MAX_ANCHOR_CAST = 15
+private const val TMDB_GENRE_DOCUMENTARY = 99
 private const val MAX_EXPANSION_QUERIES = 2
 private const val RESOLVE_TIMEOUT_MS = 7_000L
 
@@ -234,7 +237,13 @@ class SearchIntentResolver @Inject constructor(
             .distinctBy { it.key }
             .take(MAX_INSPIRATION_TITLES)
             .map { it.toIntentTitle(expansionQuery = it.title) }
-        val related = resolveRelated(anchor, language, excluded)
+        val related = resolveRelated(
+            anchor = anchor,
+            multiCandidates = candidates,
+            recommendations = recommendations,
+            language = language,
+            excluded = excluded
+        )
         val expansionQueries = expansionQueries(query, anchor, related, language)
 
         val fame = HashMap<String, Int>()
@@ -349,6 +358,8 @@ class SearchIntentResolver @Inject constructor(
 
     private suspend fun resolveRelated(
         anchor: IntentCandidate,
+        multiCandidates: List<IntentCandidate>,
+        recommendations: List<IntentCandidate>,
         language: String,
         excluded: Set<String>
     ): List<SearchIntentTitle> {
@@ -360,14 +371,43 @@ class SearchIntentResolver @Inject constructor(
             val cast = safeCall {
                 tmdbApi.getTvCredits(anchor.tmdbId, TMDB_API_KEY, language).body()
             }?.cast.orEmpty().mapNotNull { it.name }
-            val byCompany = relatedByCompany(
-                mediaType = "tv",
-                companyIds = companies,
-                anchorCast = cast,
-                language = language,
-                excluded = excluded
-            )
-            if (byCompany.isNotEmpty()) return byCompany
+            // Le raccomandazioni TMDB contengono spesso lo spin-off che il
+            // discover per casa di produzione non trova (es. Better Call Saul
+            // è la prima raccomandazione di Breaking Bad, ma è fuori dai primi
+            // candidati per popolarità). I film collegati non compaiono nelle
+            // raccomandazioni TV: li recuperiamo dai risultati della ricerca
+            // multi, verificando che condividano il cast (es. El Camino).
+            val (recommended, movies, byCompany) = coroutineScope {
+                val recommendedJob = async {
+                    relatedByRecommendedSpinOffs(recommendations, excluded)
+                }
+                val moviesJob = async {
+                    relatedMovieSpinOffs(
+                        anchor = anchor,
+                        candidates = multiCandidates,
+                        anchorCast = cast,
+                        language = language,
+                        excluded = excluded
+                    )
+                }
+                val companyJob = async {
+                    relatedByCompany(
+                        mediaType = "tv",
+                        companyIds = companies,
+                        anchorCast = cast,
+                        language = language,
+                        excluded = excluded
+                    )
+                }
+                Triple(
+                    recommendedJob.await(),
+                    moviesJob.await(),
+                    companyJob.await()
+                )
+            }
+            val combined = (recommended + movies + byCompany)
+                .distinctBy { it.displayNormalized }
+            if (combined.isNotEmpty()) return combined.take(MAX_RELATED_TITLES)
             return relatedByKeywords(anchor, language, excluded)
         }
 
@@ -397,6 +437,110 @@ class SearchIntentResolver @Inject constructor(
             language = language,
             excluded = excluded
         )
+    }
+
+    /**
+     * Spin-off già suggeriti da TMDB per il titolo cercato. A differenza delle
+     * raccomandazioni generiche teniamo solo quelli taggati come spin-off,
+     * prequel o sequel: è il caso di Better Call Saul per Breaking Bad, che il
+     * discover per casa di produzione non trova perché è fuori dai primi
+     * candidati ordinati per popolarità.
+     */
+    private suspend fun relatedByRecommendedSpinOffs(
+        recommendations: List<IntentCandidate>,
+        excluded: Set<String>
+    ): List<SearchIntentTitle> = coroutineScope {
+        recommendations
+            .asSequence()
+            .filter { it.mediaType == "tv" }
+            .filter { "tv:${it.tmdbId}" !in excluded }
+            .filter { it.votes >= MIN_ANCHOR_VOTES }
+            .take(MAX_RECOMMENDED_RELATED)
+            .toList()
+            .map { candidate ->
+                async {
+                    val keywords = safeCall {
+                        tmdbApi.getTvKeywords(candidate.tmdbId, TMDB_API_KEY)
+                            .body()?.results
+                    }.orEmpty()
+                    val isSpinOff = keywords.any { keyword ->
+                        keyword.name?.trim()?.lowercase(Locale.ROOT) in SPIN_OFF_KEYWORDS
+                    }
+                    candidate.takeIf { isSpinOff }
+                }
+            }
+            .awaitAll()
+            .filterNotNull()
+            .map { it.toIntentTitle(expansionQuery = it.title) }
+    }
+
+    /**
+     * Film legati a una serie TV (es. El Camino per Breaking Bad). Il titolo
+     * deve contenere quello della serie e il cast deve sovrapporsi, così un
+     * film omonimo ma estraneo non entra nella saga. I documentari "making of"
+     * (es. "No Half Measures") vengono esclusi: raccontano la serie ma non ne
+     * fanno parte.
+     */
+    private suspend fun relatedMovieSpinOffs(
+        anchor: IntentCandidate,
+        candidates: List<IntentCandidate>,
+        anchorCast: List<String>,
+        language: String,
+        excluded: Set<String>
+    ): List<SearchIntentTitle> {
+        val anchorKey = searchNormalizeTitle(anchor.title)
+        if (anchorKey.isEmpty() || anchorCast.isEmpty()) return emptyList()
+        val anchorCastNames = anchorCast
+            .asSequence()
+            .map { it.trim().lowercase(Locale.ROOT) }
+            .filter { it.isNotEmpty() }
+            .take(MAX_ANCHOR_CAST)
+            .toSet()
+        val movieCandidates = candidates
+            .asSequence()
+            .filter { it.mediaType == "movie" }
+            .filter { "movie:${it.tmdbId}" !in excluded }
+            .filter { it.votes >= MIN_ANCHOR_VOTES }
+            .filter { searchNormalizeTitle(it.title).contains(anchorKey) }
+            .distinctBy { it.tmdbId }
+            .take(MAX_MOVIE_RELATED_CANDIDATES)
+            .toList()
+        if (movieCandidates.isEmpty()) return emptyList()
+
+        val scored = coroutineScope {
+            movieCandidates.map { candidate ->
+                async {
+                    val details = safeCall {
+                        tmdbApi.getMovieDetails(candidate.tmdbId, TMDB_API_KEY, language)
+                            .body()
+                    }
+                    val isDocumentary = details?.genres.orEmpty()
+                        .any { it.id == TMDB_GENRE_DOCUMENTARY }
+                    if (isDocumentary) {
+                        null
+                    } else {
+                        val credits = safeCall {
+                            tmdbApi.getMovieCredits(candidate.tmdbId, TMDB_API_KEY, language)
+                                .body()
+                        }
+                        val shared = credits?.cast.orEmpty().count { member ->
+                            member.name?.trim()?.lowercase(Locale.ROOT)
+                                ?.let { it in anchorCastNames } == true
+                        }
+                        candidate to shared
+                    }
+                }
+            }.awaitAll()
+        }
+
+        return scored
+            .filterNotNull()
+            .filter { (_, shared) -> shared > 0 }
+            .sortedWith(
+                compareByDescending<Pair<IntentCandidate, Int>> { it.second }
+                    .thenByDescending { it.first.votes }
+            )
+            .map { (candidate, _) -> candidate.toIntentTitle(expansionQuery = candidate.title) }
     }
 
     private suspend fun relatedByCompany(
