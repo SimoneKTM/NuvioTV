@@ -738,6 +738,13 @@ class SearchViewModel @Inject constructor(
                 if (generation != moodGeneration) return@launch
                 val candidateTitles = response.results.map { it.title }
                     .normalizedMoodCandidateTitles(query)
+                val candidateTypes = response.results.associate { result ->
+                    searchNormalizeText(result.title) to if (result.mediaType.equals("movie", true)) {
+                        ContentType.MOVIE
+                    } else {
+                        ContentType.SERIES
+                    }
+                }
                 _uiState.update {
                     it.copy(
                         moodLoading = true,
@@ -753,7 +760,7 @@ class SearchViewModel @Inject constructor(
                 // The service only supplies candidate titles. Resolve every visible
                 // card against installed catalogs so posters, detail ids and playback
                 // remain owned by the add-ons, just like standard search.
-                searchMoodCandidatesInAddons(query, candidateTitles)
+                searchMoodCandidatesInAddons(query, candidateTitles, candidateTypes)
                 if (generation == moodGeneration) {
                     _uiState.update { it.copy(moodLoading = false) }
                 }
@@ -770,14 +777,19 @@ class SearchViewModel @Inject constructor(
                 // then ask the installed add-ons for the actual cards. Con filtri
                 // attivi il fallback non può rispettarli: meglio mostrare l'errore
                 // che presentare titoli non filtrati.
-                val fallbackTitles = if (_uiState.value.moodFilters.activeCount > 0) {
+                val fallbackCandidates = if (_uiState.value.moodFilters.activeCount > 0) {
                     emptyList()
                 } else {
                     runCatching {
                         searchIntentResolver.inspirationCandidates(query)
                     }.getOrDefault(emptyList())
-                        .map { it.displayTitle }
-                        .normalizedMoodCandidateTitles(query)
+                        .filter { it.type == ContentType.MOVIE || it.type == ContentType.SERIES }
+                        .distinctBy { searchNormalizeText(it.displayTitle) }
+                        .take(MAX_MOOD_ADDON_CANDIDATES)
+                }
+                val fallbackTitles = fallbackCandidates.map { it.displayTitle }
+                val fallbackTypes = fallbackCandidates.associate {
+                    searchNormalizeText(it.displayTitle) to it.type!!
                 }
                 android.util.Log.w("SearchVM", "inspiration fallback query='$query' candidates=$fallbackTitles")
                 _uiState.update {
@@ -791,7 +803,7 @@ class SearchViewModel @Inject constructor(
                     )
                 }
                 if (fallbackTitles.isNotEmpty()) {
-                    searchMoodCandidatesInAddons(query, fallbackTitles)
+                    searchMoodCandidatesInAddons(query, fallbackTitles, fallbackTypes)
                     if (generation == moodGeneration) _uiState.update { it.copy(moodLoading = false) }
                 }
             }
@@ -807,18 +819,56 @@ class SearchViewModel @Inject constructor(
             .take(MAX_MOOD_ADDON_CANDIDATES)
             .toList()
 
-    private suspend fun searchMoodCandidatesInAddons(query: String, titles: List<String>) {
+    private suspend fun searchMoodCandidatesInAddons(
+        query: String,
+        titles: List<String>,
+        candidateTypes: Map<String, ContentType> = emptyMap()
+    ) {
         val searchGenerationForQuery = searchGeneration
-        val targets = buildSearchTargets(_uiState.value.installedAddons)
+        // Mood and standard search start together. The mood service can fail
+        // before performSearch has finished loading the enabled addon list, so
+        // don't silently discard the fallback while installedAddons is empty.
+        val addons = _uiState.value.installedAddons.ifEmpty {
+            buildList {
+                addAll(addonRepository.enabledAddonsNow())
+                if (includeAnimeAddons) addAll(animeAddonRepository.enabledAnimeAddonsNow())
+                if (searchIncludeExtraTab) addAll(extraAddonRepository.enabledExtraAddonsNow())
+            }.also { loadedAddons ->
+                _uiState.update { state ->
+                    if (state.installedAddons.isEmpty()) state.copy(installedAddons = loadedAddons) else state
+                }
+            }
+        }
+        val targets = buildSearchTargets(addons)
         val candidateTitles = titles.normalizedMoodCandidateTitles(query)
-        if (targets.isEmpty() || candidateTitles.isEmpty()) return
+        if (targets.isEmpty() || candidateTitles.isEmpty()) {
+            android.util.Log.w(
+                "SearchVM",
+                "inspiration addon resolution skipped query='$query' addons=${addons.size} " +
+                    "targets=${targets.size} candidates=${candidateTitles.size}"
+            )
+            return
+        }
+
+        android.util.Log.i(
+            "SearchVM",
+            "inspiration resolving ${candidateTitles.size} titles across ${targets.size} addon catalogs"
+        )
 
         coroutineScope {
             val semaphore = Semaphore(permits = 2)
             candidateTitles.forEach { title ->
-                targets.forEach { (addon, catalog) ->
+                val expectedType = candidateTypes[searchNormalizeText(title)]
+                val compatibleTargets = targets.filter { (_, catalog) ->
+                    expectedType == null || catalog.matchesSearchMediaType(expectedType)
+                }
+                compatibleTargets.forEach { (addon, catalog) ->
                     launch {
                         semaphore.withPermit {
+                            android.util.Log.d(
+                                "SearchVM",
+                                "inspiration addon query title='$title' addon=${addon.displayName} catalog=${catalog.id}"
+                            )
                             loadCatalog(
                                 addon = addon,
                                 catalog = catalog,
@@ -1255,6 +1305,13 @@ class SearchViewModel @Inject constructor(
                         is NetworkResult.Success -> {
                             if (!isCurrentSearch(generation, query)) return@collect
                             succeeded = true
+                            if (!reportErrors) {
+                                android.util.Log.d(
+                                    "SearchVM",
+                                    "catalog expansion success addon=${addon.displayName} catalog=${catalog.id} " +
+                                        "query='$searchQuery' items=${result.data.items.size}"
+                                )
+                            }
                             val key = catalogKey(
                                 addonId = addon.id,
                                 addonBaseUrl = addon.baseUrl,
@@ -1371,7 +1428,8 @@ class SearchViewModel @Inject constructor(
         when (mediaType) {
             ContentType.MOVIE -> apiType.equals("movie", ignoreCase = true)
             ContentType.SERIES -> apiType.equals("series", ignoreCase = true) ||
-                apiType.equals("tv", ignoreCase = true)
+                apiType.equals("tv", ignoreCase = true) ||
+                apiType.equals("anime", ignoreCase = true)
             else -> true
         }
 

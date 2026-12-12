@@ -66,7 +66,6 @@ import androidx.compose.material.icons.filled.Category
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Explore
-import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Person
@@ -78,7 +77,6 @@ import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.Slider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -121,7 +119,6 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -135,6 +132,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.tv.material3.Border
 import androidx.tv.material3.Button
 import androidx.tv.material3.ButtonDefaults
+import androidx.tv.material3.ButtonScale
 import androidx.tv.material3.Card
 import androidx.tv.material3.CardDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
@@ -145,7 +143,6 @@ import com.nuvio.tv.LocalSidebarExpanded
 import com.nuvio.tv.LocalFocusPrimeRail
 import com.nuvio.tv.LocalContentFocusRequester
 import com.nuvio.tv.R
-import com.nuvio.tv.data.remote.mood.MoodChip
 import com.nuvio.tv.data.remote.mood.MoodFilters
 import com.nuvio.tv.data.remote.mood.MoodResult
 import com.nuvio.tv.domain.model.CardDepthSurface
@@ -153,8 +150,6 @@ import com.nuvio.tv.domain.model.DiscoverLocation
 import com.nuvio.tv.domain.model.MetaPreview
 import com.nuvio.tv.domain.model.PosterShape
 import com.nuvio.tv.domain.model.ContentType
-import com.nuvio.tv.ui.components.DropdownOption
-import com.nuvio.tv.ui.components.DropdownPicker
 import com.nuvio.tv.ui.components.EmptyScreenState
 import com.nuvio.tv.ui.components.ErrorState
 import com.nuvio.tv.ui.components.NuvioDialog
@@ -176,7 +171,7 @@ import kotlinx.coroutines.withContext
 /** Width of the WuPlay-style left panel: a 6-key row (6 * key size) plus key gaps and
  * screen padding, so keys keep the reference app's proportions. */
 private val SEARCH_LEFT_PANEL_WIDTH =
-    SearchVirtualKeyboardKeySize * 6 + NuvioTheme.spacing.xs * 5 + NuvioTheme.spacing.lg * 2
+    SearchVirtualKeyboardKeySize * 6 + SearchVirtualKeyboardKeyGap * 5 + NuvioTheme.spacing.lg * 2
 
 /** How many retries (50ms apart) for the initial focus grab before giving up. */
 private const val MAX_INITIAL_FOCUS_ATTEMPTS = 20
@@ -192,7 +187,11 @@ private val SIDEBAR_PANEL_CLEARANCE = 240.dp
 private val SIDEBAR_COLLAPSED_CLEARANCE = 72.dp
 
 /** Maximum recent-search entries shown under the virtual keyboard. */
-private const val PANEL_RECENT_SEARCH_LIMIT = 3
+// The history keeps 8 entries (SearchViewModel.MAX_RECENT_SEARCHES); the panel
+// shows four at a time and scrolls the rest under the fixed header.
+private const val PANEL_RECENT_SEARCH_LIMIT = 8
+private const val PANEL_VISIBLE_RECENT_ROWS = 4
+private val SEARCH_RECENT_ROW_HEIGHT = 36.dp
 
 /** One cell of the merged single results grid, carrying the addon that produced it. */
 private data class SearchGridEntry(
@@ -404,12 +403,11 @@ fun SearchScreen(
     var lastFocusedGridItemIndex by remember { mutableIntStateOf(-1) }
     val keyboardFirstKeyFocusRequester = remember { FocusRequester() }
     val resultsFirstItemFocusRequester = remember { FocusRequester() }
-    val moodToolbarFirstFocusRequester = remember { FocusRequester() }
     var isKeyboardFocusActive by remember { mutableStateOf(false) }
     val keyboardSpaceKeyFocusRequester = remember { FocusRequester() }
-    // How the merged grid is ordered: relevance/popularity (default), newest release, or rating.
-    var sortMode by rememberSaveable { mutableStateOf(SearchSortMode.POPULARITY) }
-    var sortExpanded by remember { mutableStateOf(false) }
+    // The merged grid always uses relevance/popularity order: the old sort menu was
+    // removed to keep the top bar minimal (only Discover + field + clear).
+    val sortMode = SearchSortMode.POPULARITY
 
     // The left input panel (search bar + virtual keyboard + recents) collapses while focus is
     // on the results grid, giving the posters the full width (4 -> 6 columns transition).
@@ -480,6 +478,37 @@ fun SearchScreen(
             uiState.recentSearches
                 .filter { it.contains(trimmedQuery, ignoreCase = true) }
                 .take(PANEL_RECENT_SEARCH_LIMIT)
+        }
+    }
+    // The recents viewport shows whole rows only: focus moves the window by
+    // one banner at a time, so the outgoing one is completely covered instead
+    // of leaving a clipped strip above the first visible row.
+    val recentScrollState = rememberScrollState()
+    val recentRowPitchPx = with(LocalDensity.current) {
+        (SEARCH_RECENT_ROW_HEIGHT + NuvioTheme.spacing.xs).toPx().roundToInt()
+    }
+    var recentFocusIndex by remember { mutableIntStateOf(-1) }
+    var recentWindowStart by remember { mutableIntStateOf(0) }
+    LaunchedEffect(panelRecentSearches) {
+        recentFocusIndex = -1
+        recentWindowStart = 0
+        runCatching { recentScrollState.scrollTo(0) }
+    }
+    LaunchedEffect(recentFocusIndex, panelRecentSearches) {
+        val index = recentFocusIndex
+        if (index < 0) return@LaunchedEffect
+        val maxStart = (panelRecentSearches.size - PANEL_VISIBLE_RECENT_ROWS).coerceAtLeast(0)
+        val targetStart = when {
+            index < recentWindowStart -> index
+            index > recentWindowStart + PANEL_VISIBLE_RECENT_ROWS - 1 ->
+                index - PANEL_VISIBLE_RECENT_ROWS + 1
+            else -> recentWindowStart
+        }.coerceIn(0, maxStart)
+        if (targetStart != recentWindowStart) {
+            recentWindowStart = targetStart
+            runCatching {
+                recentScrollState.animateScrollTo(targetStart * recentRowPitchPx)
+            }
         }
     }
 
@@ -798,10 +827,6 @@ fun SearchScreen(
             SearchInputField(
                 query = uiState.query,
                 canMoveToResults = canMoveToResults,
-                moodFiltersActiveCount = uiState.moodFilters.activeCount,
-                onOpenMoodFilters = {
-                    viewModel.onEvent(SearchEvent.MoodFiltersPanelChanged(true))
-                },
                 voiceFocusRequester = if (isVoiceSearchAvailable) voiceFocusRequester else null,
                 searchFocusRequester = searchFocusRequester,
                 onSearchFieldFocusChanged = { focused ->
@@ -823,10 +848,6 @@ fun SearchScreen(
                 onMoveToKeyboard = requestKeyboardFocus,
                 onOpenDiscover = onOpenDiscover,
                 showDiscoverButton = uiState.discoverLocation == DiscoverLocation.IN_SEARCH,
-                sortMode = sortMode,
-                sortExpanded = sortExpanded,
-                onSortExpandedChange = { sortExpanded = it },
-                onSelectSort = { sortMode = it },
                 isScreenActive = isScreenActive
             )
         }
@@ -845,10 +866,12 @@ fun SearchScreen(
         ) {
             Column(
                 modifier = Modifier
-                    // La larghezza comprende anche lo spazio del rail: senza
-                    // questo extra i tasti venivano compressi (32dp invece di
-                    // 38dp) e la colonna sinistra sembrava incollata al bordo.
-                    .width(SEARCH_LEFT_PANEL_WIDTH + SIDEBAR_COLLAPSED_CLEARANCE)
+                    // Pannello compatto come prima: la larghezza include già lo
+                    // spazio del rail (72dp) più i tasti e i loro gap. I tasti
+                    // restano 34dp in altezza e ~28dp in larghezza, come nello
+                    // screenshot di riferimento, senza essere tirati a tutta
+                    // larghezza.
+                    .width(SEARCH_LEFT_PANEL_WIDTH)
                     .fillMaxHeight()
                     .clipToBounds()
                     .padding(
@@ -893,18 +916,37 @@ fun SearchScreen(
 
                 if (panelRecentSearches.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(NuvioTheme.spacing.lg))
-                    // Regione dedicata: scorre solo questa, mai la tastiera.
-                    // Il peso massimo è lo spazio rimasto sotto i tasti.
+                    // Titolo fisso: resta ancorato sotto la tastiera mentre i
+                    // banner delle ricerche recenti scorrono.
+                    Text(
+                        text = stringResource(R.string.search_recent_title),
+                        style = androidx.tv.material3.MaterialTheme.typography.titleSmall,
+                        color = NuvioTheme.colors.TextPrimary
+                    )
+                    Spacer(modifier = Modifier.height(NuvioTheme.spacing.xs))
+                    // Regione dedicata: scorrono solo i banner, mai la tastiera
+                    // né il titolo "Ricerche recenti". Il peso massimo è lo
+                    // spazio rimasto sotto i tasti.
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .weight(1f)
+                            // Quattro righe intere: la quinta resta fuori dal
+                            // viewport finché non si scorre, così nessun banner
+                            // viene mostrato tagliato a metà.
+                            .height(
+                                SEARCH_RECENT_ROW_HEIGHT * PANEL_VISIBLE_RECENT_ROWS +
+                                    NuvioTheme.spacing.xs * (PANEL_VISIBLE_RECENT_ROWS - 1)
+                            )
+                            // Margine destro dentro il pannello: il bordo
+                            // arrotondato non finisce sul clip (o sotto
+                            // l'overscan della TV) e resta sempre visibile.
+                            .padding(end = NuvioTheme.spacing.lg)
                             .clipToBounds()
                     ) {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .verticalScroll(rememberScrollState())
+                                .verticalScroll(recentScrollState)
                         ) {
                             RecentSearchesPanel(
                                 recentSearches = panelRecentSearches,
@@ -913,6 +955,7 @@ fun SearchScreen(
                                     isRecentSearchSectionFocused = focused
                                     if (focused) showInputArea()
                                 },
+                                onItemFocused = { recentFocusIndex = it },
                                 firstItemFocusRequester = recentFirstItemFocusRequester,
                                 resultsFocusRequester = activeResultsFocusRequester,
                                 onSubmit = {
@@ -992,170 +1035,135 @@ fun SearchScreen(
                 .clipToBounds()
                 .recompositionHighlighter()
         ) {
-            val showMoodToolbar = uiState.moodHasSearched ||
-                uiState.moodFilters.activeCount > 0 ||
-                uiState.moodChips.isNotEmpty()
-            Column(modifier = Modifier.fillMaxSize()) {
-                if (showMoodToolbar) {
-                    MoodToolbar(
-                        chips = uiState.moodChips,
-                        discovery = uiState.moodDiscovery,
-                        resultCount = displayResults.size,
-                        semanticQuery = uiState.moodSemanticQuery,
-                        startPadding = if (inputAreaActive) {
-                            NuvioTheme.spacing.lg
-                        } else {
-                            SIDEBAR_COLLAPSED_CLEARANCE
-                        },
-                        onRemoveChip = { chip ->
-                            viewModel.onEvent(SearchEvent.RemoveMoodChip(chip))
-                        },
-                        onDiscoveryChange = { value ->
-                            viewModel.onEvent(SearchEvent.MoodDiscoveryChanged(value))
-                        },
-                        firstFocusRequester = moodToolbarFirstFocusRequester,
-                        resultsFocusRequester = resultsFirstItemFocusRequester,
-                        onUpToSearch = {
-                            runCatching { searchFocusRequester.requestFocus() }
-                        }
-                    )
-                }
-                Box(modifier = Modifier.weight(1f)) {
-                    when {
-                        displayResults.isNotEmpty() -> {
-                            SingleSearchResultsGrid(
-                                entries = displayResults,
-                                gridState = resultsGridState,
-                                posterCardStyle = posterCardStyle,
-                                showPosterLabels = uiState.posterLabelsEnabled,
-                                isItemWatched = { item ->
-                                    val isSeries = item.apiType.equals("series", ignoreCase = true) ||
-                                        item.apiType.equals("tv", ignoreCase = true)
-                                    if (isSeries) item.id in watchedSeriesIds else item.id in watchedMovieIds
-                                },
-                                entryFocusRequester = resultsFirstItemFocusRequester,
-                                restorerFocusedIndex = if (restoringSearchFocus.value) viewModel.savedFocusItemIndex else -1,
-                                focusedItemIndex = when {
-                                    restoringSearchFocus.value -> viewModel.savedFocusItemIndex
-                                    focusResults -> 0
-                                    else -> -1
-                                },
-                                onItemFocused = { itemIndex ->
-                                    if (focusResults) {
-                                        focusResults = false
-                                    }
-                                    if (restoringSearchFocus.value) {
-                                        restoringSearchFocus.value = false
-                                        didRestoreSearchFocus.value = true
-                                        viewModel.hasSavedSearchFocus = false
-                                    }
-                                    // User manually navigated to a result: cancel any
-                                    // pending auto-focus so it doesn't steal focus later.
-                                    pendingFocusMoveToResultsQuery = null
-                                    lastFocusedGridItemIndex = itemIndex
-                                    // The keyboard slides away while the results hold
-                                    // focus. Debounced so a focus bounce during the
-                                    // column re-layout cannot make it blink.
-                                    scheduleInputAreaHide(140L)
-                                },
-                                onItemClick = { id, type, addonBaseUrl ->
-                                    // Save focus state to ViewModel before navigating
-                                    viewModel.savedFocusItemIndex = lastFocusedGridItemIndex.coerceAtLeast(0)
-                                    viewModel.savedResultsScrollPosition =
-                                        resultsGridState.firstVisibleItemIndex to resultsGridState.firstVisibleItemScrollOffset
-                                    viewModel.hasSavedSearchFocus = true
-                                    val clickedItem = uiState.catalogRows
-                                        .flatMap { it.items }
-                                        .firstOrNull { it.id == id }
-                                    HeroBackdropState.update(clickedItem?.backdropUrl)
-                                    onNavigateToDetail(id, type, addonBaseUrl)
-                                },
-                                onItemLongPress = { item, addonBaseUrl ->
-                                    // I titoli arrivati dal servizio semantico aprono il
-                                    // feedback; gli altri restano sul menu poster.
-                                    val moodResult = uiState.moodResults.firstOrNull {
-                                        searchNormalizeTitle(it.title) == searchNormalizeTitle(item.name)
-                                    }
-                                    if (moodResult != null) {
-                                        viewModel.onEvent(
-                                            SearchEvent.MoodFeedbackRequested(moodResult)
-                                        )
-                                    } else {
-                                        viewModel.posterOptions.show(item, addonBaseUrl)
-                                    }
-                                },
-                                onFirstColumnLeftPress = {
-                                    if (focusPrimeRail?.invoke() != true) {
-                                        showInputArea()
-                                        pendingKeyboardFocus = true
-                                    }
-                                },
-                                onFirstRowUpPress = {
-                                    // Con la striscia semantica visibile, su dalla
-                                    // prima riga porta ai chip/slider; altrimenti
-                                    // direttamente al campo di ricerca.
-                                    val movedToToolbar = showMoodToolbar && runCatching {
-                                        moodToolbarFirstFocusRequester.requestFocus()
-                                    }.getOrDefault(false)
-                                    if (!movedToToolbar) {
-                                        runCatching { searchFocusRequester.requestFocus() }
-                                    }
-                                },
-                                showLoadingFooter = uiState.isSearching ||
-                                    hasPendingUnsubmittedQuery ||
-                                    uiState.moodLoading,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        }
+            Box(modifier = Modifier.fillMaxSize()) {
+                when {
+                    displayResults.isNotEmpty() -> {
+                        SingleSearchResultsGrid(
+                            entries = displayResults,
+                            gridState = resultsGridState,
+                            posterCardStyle = posterCardStyle,
+                            showPosterLabels = uiState.posterLabelsEnabled,
+                            isItemWatched = { item ->
+                                val isSeries = item.apiType.equals("series", ignoreCase = true) ||
+                                    item.apiType.equals("tv", ignoreCase = true)
+                                if (isSeries) item.id in watchedSeriesIds else item.id in watchedMovieIds
+                            },
+                            entryFocusRequester = resultsFirstItemFocusRequester,
+                            restorerFocusedIndex = if (restoringSearchFocus.value) viewModel.savedFocusItemIndex else -1,
+                            focusedItemIndex = when {
+                                restoringSearchFocus.value -> viewModel.savedFocusItemIndex
+                                focusResults -> 0
+                                else -> -1
+                            },
+                            onItemFocused = { itemIndex ->
+                                if (focusResults) {
+                                    focusResults = false
+                                }
+                                if (restoringSearchFocus.value) {
+                                    restoringSearchFocus.value = false
+                                    didRestoreSearchFocus.value = true
+                                    viewModel.hasSavedSearchFocus = false
+                                }
+                                // User manually navigated to a result: cancel any
+                                // pending auto-focus so it doesn't steal focus later.
+                                pendingFocusMoveToResultsQuery = null
+                                lastFocusedGridItemIndex = itemIndex
+                                // The keyboard slides away while the results hold
+                                // focus. Debounced so a focus bounce during the
+                                // column re-layout cannot make it blink.
+                                scheduleInputAreaHide(140L)
+                            },
+                            onItemClick = { id, type, addonBaseUrl ->
+                                // Save focus state to ViewModel before navigating
+                                viewModel.savedFocusItemIndex = lastFocusedGridItemIndex.coerceAtLeast(0)
+                                viewModel.savedResultsScrollPosition =
+                                    resultsGridState.firstVisibleItemIndex to resultsGridState.firstVisibleItemScrollOffset
+                                viewModel.hasSavedSearchFocus = true
+                                val clickedItem = uiState.catalogRows
+                                    .flatMap { it.items }
+                                    .firstOrNull { it.id == id }
+                                HeroBackdropState.update(clickedItem?.backdropUrl)
+                                onNavigateToDetail(id, type, addonBaseUrl)
+                            },
+                            onItemLongPress = { item, addonBaseUrl ->
+                                // I titoli arrivati dal servizio semantico aprono il
+                                // feedback; gli altri restano sul menu poster.
+                                val moodResult = uiState.moodResults.firstOrNull {
+                                    searchNormalizeTitle(it.title) == searchNormalizeTitle(item.name)
+                                }
+                                if (moodResult != null) {
+                                    viewModel.onEvent(
+                                        SearchEvent.MoodFeedbackRequested(moodResult)
+                                    )
+                                } else {
+                                    viewModel.posterOptions.show(item, addonBaseUrl)
+                                }
+                            },
+                            onFirstColumnLeftPress = {
+                                if (focusPrimeRail?.invoke() != true) {
+                                    showInputArea()
+                                    pendingKeyboardFocus = true
+                                }
+                            },
+                            onFirstRowUpPress = {
+                                // Up from the first row always returns to the
+                                // search field (the mood strip is gone).
+                                runCatching { searchFocusRequester.requestFocus() }
+                            },
+                            showLoadingFooter = uiState.isSearching ||
+                                hasPendingUnsubmittedQuery ||
+                                uiState.moodLoading,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
 
-                        showGhostSkeleton -> {
-                            SearchResultsSkeletonGrid(
-                                posterCardStyle = posterCardStyle,
-                                modifier = Modifier
-                            )
-                        }
+                    showGhostSkeleton -> {
+                        SearchResultsSkeletonGrid(
+                            posterCardStyle = posterCardStyle,
+                            modifier = Modifier
+                        )
+                    }
 
-                        trimmedQuery.length < MIN_SEARCH_QUERY_LENGTH &&
-                            !uiState.isSearching &&
-                            !uiState.moodHasSearched -> {
-                            EmptyScreenState(
-                                title = stringResource(R.string.search_start_title),
-                                subtitle = stringResource(R.string.search_start_subtitle),
-                                icon = Icons.Default.Search
-                            )
-                        }
+                    trimmedQuery.length < MIN_SEARCH_QUERY_LENGTH &&
+                        !uiState.isSearching &&
+                        !uiState.moodHasSearched -> {
+                        EmptyScreenState(
+                            title = stringResource(R.string.search_start_title),
+                            subtitle = stringResource(R.string.search_start_subtitle),
+                            icon = Icons.Default.Search
+                        )
+                    }
 
-                        uiState.error != null -> {
-                            ErrorState(
-                                message = uiState.error ?: stringResource(R.string.search_error_failed),
-                                onRetry = { viewModel.onEvent(SearchEvent.Retry) },
-                                retryFocusRequester = resultsFirstItemFocusRequester
-                            )
-                        }
+                    uiState.error != null -> {
+                        ErrorState(
+                            message = uiState.error ?: stringResource(R.string.search_error_failed),
+                            onRetry = { viewModel.onEvent(SearchEvent.Retry) },
+                            retryFocusRequester = resultsFirstItemFocusRequester
+                        )
+                    }
 
-                        uiState.moodError != null -> {
-                            ErrorState(
-                                message = uiState.moodError
-                                    ?: stringResource(R.string.search_mood_error_generic),
-                                onRetry = { viewModel.onEvent(SearchEvent.MoodRetry) },
-                                retryFocusRequester = resultsFirstItemFocusRequester
-                            )
-                        }
+                    uiState.moodError != null -> {
+                        ErrorState(
+                            message = uiState.moodError
+                                ?: stringResource(R.string.search_mood_error_generic),
+                            onRetry = { viewModel.onEvent(SearchEvent.MoodRetry) },
+                            retryFocusRequester = resultsFirstItemFocusRequester
+                        )
+                    }
 
-                        (hasPendingUnsubmittedQuery || uiState.isSearching || uiState.moodLoading) -> {
-                            SearchResultsSkeletonGrid(
-                                posterCardStyle = posterCardStyle,
-                                modifier = Modifier
-                            )
-                        }
+                    (hasPendingUnsubmittedQuery || uiState.isSearching || uiState.moodLoading) -> {
+                        SearchResultsSkeletonGrid(
+                            posterCardStyle = posterCardStyle,
+                            modifier = Modifier
+                        )
+                    }
 
-                        else -> {
-                            EmptyScreenState(
-                                title = stringResource(R.string.search_no_results_title),
-                                subtitle = stringResource(R.string.search_no_results_subtitle),
-                                icon = Icons.Default.Search
-                            )
-                        }
+                    else -> {
+                        EmptyScreenState(
+                            title = stringResource(R.string.search_no_results_title),
+                            subtitle = stringResource(R.string.search_no_results_subtitle),
+                            icon = Icons.Default.Search
+                        )
                     }
                 }
             }
@@ -1205,8 +1213,6 @@ fun SearchScreen(
 private fun SearchInputField(
     query: String,
     canMoveToResults: Boolean,
-    moodFiltersActiveCount: Int,
-    onOpenMoodFilters: () -> Unit,
     voiceFocusRequester: FocusRequester?,
     searchFocusRequester: FocusRequester,
     onSearchFieldFocusChanged: (Boolean) -> Unit,
@@ -1221,14 +1227,9 @@ private fun SearchInputField(
     onMoveToKeyboard: (() -> Unit)?,
     onOpenDiscover: () -> Unit,
     showDiscoverButton: Boolean,
-    sortMode: SearchSortMode,
-    sortExpanded: Boolean,
-    onSortExpandedChange: (Boolean) -> Unit,
-    onSelectSort: (SearchSortMode) -> Unit,
     isScreenActive: Boolean = true
 ) {
     var isDiscoverButtonFocused by remember { mutableStateOf(false) }
-    var isFiltersButtonFocused by remember { mutableStateOf(false) }
     var isVoiceButtonFocused by remember { mutableStateOf(false) }
     var isClearButtonFocused by remember { mutableStateOf(false) }
     var isSearchFieldFocused by remember { mutableStateOf(false) }
@@ -1437,122 +1438,8 @@ private fun SearchInputField(
             }
         }
 
-        IconButton(
-            onClick = onOpenMoodFilters,
-            modifier = Modifier
-                .onFocusChanged { isFiltersButtonFocused = it.isFocused }
-                .onPreviewKeyEvent { keyEvent ->
-                    if (keyEvent.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_DOWN &&
-                        keyEvent.nativeKeyEvent.action == KeyEvent.ACTION_DOWN &&
-                        onMoveToKeyboard != null
-                    ) {
-                        onMoveToKeyboard()
-                        true
-                    } else {
-                        false
-                    }
-                }
-                .size(NuvioTheme.spacing.xxl)
-                .border(
-                    width = if (isFiltersButtonFocused || moodFiltersActiveCount > 0) {
-                        NuvioTheme.spacing.xxs
-                    } else {
-                        NuvioTheme.spacing.hairline
-                    },
-                    color = if (isFiltersButtonFocused) {
-                        NuvioTheme.colors.FocusRing
-                    } else if (moodFiltersActiveCount > 0) {
-                        NuvioTheme.colors.Secondary
-                    } else {
-                        NuvioTheme.colors.Border
-                    },
-                    shape = fieldShape
-                )
-                .background(
-                    color = if (moodFiltersActiveCount > 0) {
-                        NuvioTheme.colors.Secondary.copy(alpha = 0.18f)
-                    } else {
-                        NuvioTheme.colors.BackgroundCard
-                    },
-                    shape = fieldShape
-                )
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xxs)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.FilterList,
-                    contentDescription = stringResource(R.string.search_mood_filters),
-                    tint = if (moodFiltersActiveCount > 0) {
-                        NuvioTheme.colors.Secondary
-                    } else {
-                        NuvioTheme.colors.TextPrimary
-                    },
-                    modifier = Modifier.size(18.dp)
-                )
-                if (moodFiltersActiveCount > 0) {
-                    Text(
-                        text = moodFiltersActiveCount.toString(),
-                        style = androidx.tv.material3.MaterialTheme.typography.labelMedium,
-                        color = NuvioTheme.colors.Secondary
-                    )
-                }
-            }
-        }
-
-        // Sort menu: same dropdown the Library uses, parked at the end of the bar so it
-        // never sits on top of the results grid (the old chip row did).
-        DropdownPicker(
-            modifier = Modifier
-                .width(180.dp)
-                .onPreviewKeyEvent { keyEvent ->
-                    if (keyEvent.nativeKeyEvent.action != KeyEvent.ACTION_DOWN) {
-                        return@onPreviewKeyEvent false
-                    }
-                    when (keyEvent.nativeKeyEvent.keyCode) {
-                        // Same contract as the field: up = Scopri, down = results.
-                        KeyEvent.KEYCODE_DPAD_UP ->
-                            runCatching { discoverFocusRequester.requestFocus() }
-                                .getOrDefault(false)
-
-                        KeyEvent.KEYCODE_DPAD_DOWN -> {
-                            if (canMoveToResults) {
-                                onMoveToResults()
-                                true
-                            } else {
-                                // No results yet: let the default search find the
-                                // keyboard / empty state below.
-                                false
-                            }
-                        }
-
-                        else -> false
-                    }
-                },
-            title = stringResource(R.string.search_sort_title),
-            value = stringResource(sortMode.labelRes),
-            selectedValue = sortMode.name,
-            expanded = sortExpanded,
-            options = SearchSortMode.entries.map {
-                DropdownOption(stringResource(it.labelRes), it.name)
-            },
-            onExpandedChange = onSortExpandedChange,
-            onSelect = { option ->
-                SearchSortMode.entries.firstOrNull { it.name == option.value }
-                    ?.let(onSelectSort)
-                onSortExpandedChange(false)
-            }
-        )
     }
 }
-
-private val SearchSortMode.labelRes: Int
-    get() = when (this) {
-        SearchSortMode.POPULARITY -> R.string.search_sort_popularity
-        SearchSortMode.RELEASE -> R.string.search_sort_release
-        SearchSortMode.RATING -> R.string.search_sort_rating
-    }
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
@@ -1562,7 +1449,8 @@ private fun RecentSearchesPanel(
     onSectionFocusChanged: (Boolean) -> Unit,
     firstItemFocusRequester: FocusRequester,
     resultsFocusRequester: FocusRequester? = null,
-    onSubmit: () -> Unit
+    onSubmit: () -> Unit,
+    onItemFocused: (Int) -> Unit = {}
 ) {
     Column(
         modifier = Modifier
@@ -1573,19 +1461,15 @@ private fun RecentSearchesPanel(
             },
         verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs)
     ) {
-        Text(
-            text = stringResource(R.string.search_recent_title),
-            style = androidx.tv.material3.MaterialTheme.typography.titleSmall,
-            color = NuvioTheme.colors.TextPrimary
-        )
-
         recentSearches.forEachIndexed { index, recentQuery ->
             val isLast = index == recentSearches.lastIndex
             Button(
                 onClick = { onSearchSelected(recentQuery) },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(40.dp)
+                    // 36dp come nella versione precedente: le quattro recenti
+                    // entrano tutte sotto la tastiera senza tagliare l'ultima.
+                    .height(SEARCH_RECENT_ROW_HEIGHT)
                     .then(
                         if (index == 0) {
                             Modifier.focusRequester(firstItemFocusRequester)
@@ -1593,6 +1477,9 @@ private fun RecentSearchesPanel(
                             Modifier
                         }
                     )
+                    .onFocusChanged { state ->
+                        if (state.isFocused) onItemFocused(index)
+                    }
                     .then(
                         // Right from a recent search jumps straight into the results grid,
                         // same as the virtual keyboard's last column.
@@ -1612,6 +1499,10 @@ private fun RecentSearchesPanel(
                             false
                         }
                     },
+                // No focus scale: the TV Button grows around its center and the
+                // enlarged row would overflow the panel's clipToBounds(), cutting
+                // the right edge of long recent queries.
+                scale = ButtonScale.None,
                 colors = ButtonDefaults.colors(
                     containerColor = NuvioTheme.colors.BackgroundCard,
                     contentColor = NuvioTheme.colors.TextPrimary,
@@ -1848,163 +1739,6 @@ private fun SingleSearchResultsGrid(
                         }
                     }
                 }
-            }
-        }
-    }
-}
-
-/** Non-focusable ghost poster shown while more search results are on the way. */
-@OptIn(ExperimentalTvMaterial3Api::class)
-@Composable
-private fun MoodToolbar(
-    chips: List<MoodChip>,
-    discovery: Float,
-    resultCount: Int,
-    semanticQuery: String,
-    startPadding: Dp,
-    onRemoveChip: (MoodChip) -> Unit,
-    onDiscoveryChange: (Float) -> Unit,
-    firstFocusRequester: FocusRequester,
-    resultsFocusRequester: FocusRequester,
-    onUpToSearch: () -> Unit
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            // Con la tastiera visibile il pannello sinistro copre già il rail;
-            // quando il pannello collassa la striscia deve arretrare della stessa
-            // clearance della griglia, altrimenti le etichette finiscono sotto
-            // la sidebar (prima si vedeva solo la "a" di "Scoperta").
-            .padding(start = startPadding, end = NuvioTheme.spacing.lg)
-            .padding(bottom = NuvioTheme.spacing.xs),
-        verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm)
-        ) {
-            Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .horizontalScroll(rememberScrollState())
-                    .onPreviewKeyEvent { event ->
-                        // Prima riga della striscia: su torna al campo di ricerca.
-                        if (event.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_UP &&
-                            event.nativeKeyEvent.action == KeyEvent.ACTION_DOWN
-                        ) {
-                            onUpToSearch()
-                            true
-                        } else {
-                            false
-                        }
-                    },
-                horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                chips.forEachIndexed { index, chip ->
-                    Button(
-                        onClick = { onRemoveChip(chip) },
-                        modifier = if (index == 0) {
-                            Modifier.focusRequester(firstFocusRequester)
-                        } else {
-                            Modifier
-                        },
-                        colors = ButtonDefaults.colors(
-                            containerColor = NuvioTheme.colors.BackgroundCard,
-                            contentColor = NuvioTheme.colors.TextPrimary,
-                            focusedContainerColor = NuvioTheme.colors.FocusBackground,
-                            focusedContentColor = NuvioTheme.colors.Primary
-                        ),
-                        shape = ButtonDefaults.shape(RoundedCornerShape(NuvioTheme.radii.sm))
-                    ) {
-                        Text(
-                            text = "${chip.label}: ${chip.display}  ✕",
-                            style = androidx.tv.material3.MaterialTheme.typography.labelMedium,
-                            maxLines = 1
-                        )
-                    }
-                }
-            }
-            Text(
-                text = stringResource(R.string.search_mood_count, resultCount),
-                style = androidx.tv.material3.MaterialTheme.typography.labelMedium,
-                color = NuvioTheme.colors.TextSecondary
-            )
-        }
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm)
-        ) {
-            Text(
-                text = stringResource(R.string.search_mood_discovery),
-                style = androidx.tv.material3.MaterialTheme.typography.labelMedium,
-                color = NuvioTheme.colors.TextSecondary
-            )
-            Text(
-                text = stringResource(R.string.search_mood_discovery_popular),
-                style = androidx.tv.material3.MaterialTheme.typography.labelSmall,
-                color = NuvioTheme.colors.TextTertiary
-            )
-            Slider(
-                value = discovery,
-                onValueChange = onDiscoveryChange,
-                valueRange = 0f..1f,
-                steps = 9,
-                modifier = Modifier
-                    .width(200.dp)
-                    .then(
-                        if (chips.isEmpty()) {
-                            Modifier.focusRequester(firstFocusRequester)
-                        } else {
-                            Modifier
-                        }
-                    )
-                    .focusProperties { down = resultsFocusRequester }
-                    .onPreviewKeyEvent { event ->
-                        if (event.nativeKeyEvent.action != KeyEvent.ACTION_DOWN) {
-                            return@onPreviewKeyEvent false
-                        }
-                        when (event.nativeKeyEvent.keyCode) {
-                            // Senza chip la prima riga è questa: su torna al campo.
-                            KeyEvent.KEYCODE_DPAD_UP -> {
-                                if (chips.isEmpty()) {
-                                    onUpToSearch()
-                                    true
-                                } else {
-                                    false
-                                }
-                            }
-                            // Il componente Slider TV consuma il DOWN per decrementare
-                            // il valore, quindi il focusProperties non entrerebbe mai in
-                            // gioco: intercettiamo il tasto in preview e spostiamo il
-                            // focus sui risultati (o su Riprova, se la griglia è in errore).
-                            KeyEvent.KEYCODE_DPAD_DOWN -> {
-                                runCatching { resultsFocusRequester.requestFocus() }
-                                true
-                            }
-                            else -> false
-                        }
-                    }
-            )
-            Text(
-                text = stringResource(R.string.search_mood_discovery_hidden),
-                style = androidx.tv.material3.MaterialTheme.typography.labelSmall,
-                color = NuvioTheme.colors.TextTertiary
-            )
-            if (semanticQuery.isNotBlank()) {
-                Text(
-                    text = stringResource(R.string.search_mood_semantic, semanticQuery),
-                    style = androidx.tv.material3.MaterialTheme.typography.labelSmall,
-                    color = NuvioTheme.colors.TextTertiary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-            } else {
-                Spacer(modifier = Modifier.weight(1f))
             }
         }
     }

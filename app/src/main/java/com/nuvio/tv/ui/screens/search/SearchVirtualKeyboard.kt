@@ -37,7 +37,6 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.Icon
 import androidx.tv.material3.MaterialTheme
@@ -59,7 +58,8 @@ private val KEYBOARD_ROWS: List<List<String>> = listOf(
     listOf("5", "6", "7", "8", "9", "0")
 )
 
-internal val SearchVirtualKeyboardKeySize = 38.dp
+internal val SearchVirtualKeyboardKeySize = 34.dp
+internal val SearchVirtualKeyboardKeyGap = 4.dp
 
 /**
  * On-screen 6x6 side keyboard used while the search field is focused.
@@ -93,7 +93,7 @@ internal fun SearchVirtualKeyboard(
                 onFocusChanged?.invoke(state.hasFocus || state.isFocused)
             }
             .recompositionHighlighter(),
-        verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs)
+        verticalArrangement = Arrangement.spacedBy(SearchVirtualKeyboardKeyGap)
     ) {
         // Plain rows, not a LazyVerticalGrid: the panel that hosts this keyboard is
         // itself vertically scrollable (540dp Fire TVs), and a lazy grid measured with
@@ -105,12 +105,12 @@ internal fun SearchVirtualKeyboard(
                 .fillMaxWidth()
                 .focusGroup()
                 .dpadRepeatThrottle(),
-            verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs)
+            verticalArrangement = Arrangement.spacedBy(SearchVirtualKeyboardKeyGap)
         ) {
             KEYBOARD_ROWS.forEach { rowKeys ->
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs)
+                    horizontalArrangement = Arrangement.spacedBy(SearchVirtualKeyboardKeyGap)
                 ) {
                     rowKeys.forEach { label ->
                         val isLastColumn = KEYBOARD_ROWS.any { it.last() == label }
@@ -176,7 +176,7 @@ internal fun SearchVirtualKeyboard(
             }
         }
 
-        Spacer(modifier = Modifier.height(NuvioTheme.spacing.xs))
+        Spacer(modifier = Modifier.height(SearchVirtualKeyboardKeyGap))
 
         // Action row: space + backspace, mirroring the reference layout's bottom strip.
         Row(
@@ -199,7 +199,7 @@ internal fun SearchVirtualKeyboard(
                         false
                     }
                 },
-            horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs)
+            horizontalArrangement = Arrangement.spacedBy(SearchVirtualKeyboardKeyGap)
         ) {
             KeyCell(
                 label = "",
@@ -221,7 +221,7 @@ internal fun SearchVirtualKeyboard(
                 label = "",
                 icon = Icons.Default.Backspace,
                 modifier = Modifier
-                    .width(SearchVirtualKeyboardKeySize * 2 + NuvioTheme.spacing.xs)
+                    .width(SearchVirtualKeyboardKeySize * 2 + SearchVirtualKeyboardKeyGap)
                     .height(SearchVirtualKeyboardKeySize)
                     .then(
                         if (resultsFocusRequester != null) {
@@ -300,12 +300,12 @@ private fun KeyCell(
                 imageVector = icon,
                 contentDescription = label.ifBlank { "action" },
                 tint = contentColor,
-                modifier = Modifier.size(22.dp)
+                modifier = Modifier.size(20.dp)
             )
         } else {
             Text(
                 text = label,
-                style = MaterialTheme.typography.titleMedium.copy(fontSize = 18.sp),
+                style = MaterialTheme.typography.titleMedium,
                 color = contentColor
             )
         }
