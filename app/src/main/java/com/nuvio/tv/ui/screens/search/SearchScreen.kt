@@ -611,18 +611,36 @@ fun SearchScreen(
             mergedResults
         }
     }
+    // Ordine della barra ibrida: prima la "saga" del titolo cercato (match
+    // esatto, titoli che iniziano con la query e titoli legati risolti da TMDB,
+    // es. "Berlino" per "La casa di carta"), poi i consigli semantici, poi il
+    // resto dei risultati classici. Le chiavi evitano doppioni fra i blocchi.
     val displayResults = remember(
         visibleMoodEntries,
         mergedResults,
         uiState.moodHasSearched,
-        uiState.moodFilters.activeCount
+        uiState.moodFilters.activeCount,
+        uiState.searchIntent,
+        trimmedSubmittedQuery
     ) {
         when {
             !uiState.moodHasSearched -> mergedResults
             uiState.moodFilters.activeCount > 0 -> visibleMoodEntries
             else -> {
-                val semanticKeys = visibleMoodEntries.map { it.key() }.toSet()
-                visibleMoodEntries + mergedResults.filterNot { it.key() in semanticKeys }
+                val queryKey = searchNormalizeTitle(trimmedSubmittedQuery)
+                val intent = uiState.searchIntent
+                val sagaEntries = mergedResults.filter { entry ->
+                    val titleKey = searchNormalizeTitle(entry.item.name)
+                    (queryKey.isNotBlank() && titleKey.startsWith(queryKey)) ||
+                        (intent != null && intent.isResolved &&
+                            intent.groupOf(entry.item) <= SEARCH_GROUP_RELATED)
+                }
+                val sagaKeys = sagaEntries.mapTo(HashSet()) { it.key() }
+                val semanticEntries = visibleMoodEntries.filterNot { it.key() in sagaKeys }
+                val semanticKeys = semanticEntries.mapTo(HashSet()) { it.key() }
+                sagaEntries +
+                    semanticEntries +
+                    mergedResults.filterNot { it.key() in sagaKeys || it.key() in semanticKeys }
             }
         }
     }
