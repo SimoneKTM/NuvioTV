@@ -941,10 +941,9 @@ fun SearchScreen(
                                 SEARCH_RECENT_ROW_HEIGHT * PANEL_VISIBLE_RECENT_ROWS +
                                     NuvioTheme.spacing.xs * (PANEL_VISIBLE_RECENT_ROWS - 1)
                             )
-                            // Margine destro dentro il pannello: il bordo
-                            // arrotondato non finisce sul clip (o sotto
-                            // l'overscan della TV) e resta sempre visibile.
-                            .padding(end = NuvioTheme.spacing.lg)
+                            // Nessun margine destro: i banner arrivano allo
+                            // stesso bordo della riga ↵/⌫ della tastiera,
+                            // come nella versione originale.
                             .clipToBounds()
                     ) {
                         Column(
