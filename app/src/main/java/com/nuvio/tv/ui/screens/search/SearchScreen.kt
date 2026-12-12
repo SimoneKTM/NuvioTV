@@ -611,10 +611,12 @@ fun SearchScreen(
             mergedResults
         }
     }
-    // Ordine della barra ibrida: prima la "saga" del titolo cercato (match
-    // esatto, titoli che iniziano con la query e titoli legati risolti da TMDB,
-    // es. "Berlino" per "La casa di carta"), poi i consigli semantici, poi il
-    // resto dei risultati classici. Le chiavi evitano doppioni fra i blocchi.
+    // Ordine della barra ibrida: prima la "saga" vera del titolo cercato, poi i
+    // consigli semantici, poi il resto dei risultati classici. Quando TMDB
+    // risolve la query la saga è composta solo dai titoli principali e da quelli
+    // collegati (es. "Berlino" per "La casa di carta"): così omonimi come
+    // "Dexter's Laboratory" non entrano nel primo blocco solo perché iniziano
+    // con la stessa parola. Se TMDB non risolve, si torna al match per prefisso.
     val displayResults = remember(
         visibleMoodEntries,
         mergedResults,
@@ -628,12 +630,14 @@ fun SearchScreen(
             uiState.moodFilters.activeCount > 0 -> visibleMoodEntries
             else -> {
                 val queryKey = searchNormalizeTitle(trimmedSubmittedQuery)
-                val intent = uiState.searchIntent
+                val resolvedIntent = uiState.searchIntent?.takeIf { it.isResolved }
                 val sagaEntries = mergedResults.filter { entry ->
-                    val titleKey = searchNormalizeTitle(entry.item.name)
-                    (queryKey.isNotBlank() && titleKey.startsWith(queryKey)) ||
-                        (intent != null && intent.isResolved &&
-                            intent.groupOf(entry.item) <= SEARCH_GROUP_RELATED)
+                    if (resolvedIntent != null) {
+                        resolvedIntent.groupOf(entry.item) <= SEARCH_GROUP_RELATED
+                    } else {
+                        val titleKey = searchNormalizeTitle(entry.item.name)
+                        queryKey.isNotBlank() && titleKey.startsWith(queryKey)
+                    }
                 }
                 val sagaKeys = sagaEntries.mapTo(HashSet()) { it.key() }
                 val semanticEntries = visibleMoodEntries.filterNot { it.key() in sagaKeys }
