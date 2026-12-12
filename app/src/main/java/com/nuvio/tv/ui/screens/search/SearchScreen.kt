@@ -191,7 +191,10 @@ private val SIDEBAR_COLLAPSED_CLEARANCE = 72.dp
 // shows four at a time and scrolls the rest under the fixed header.
 private const val PANEL_RECENT_SEARCH_LIMIT = 8
 private const val PANEL_VISIBLE_RECENT_ROWS = 4
-private val SEARCH_RECENT_ROW_HEIGHT = 36.dp
+
+// 40dp come nella versione originale: con 36dp il Button tagliava i discendenti
+// delle lettere (y, g) perché la riga di testo non entrava nel content padding.
+private val SEARCH_RECENT_ROW_HEIGHT = 40.dp
 
 /** One cell of the merged single results grid, carrying the addon that produced it. */
 private data class SearchGridEntry(
@@ -504,11 +507,12 @@ fun SearchScreen(
                 index - PANEL_VISIBLE_RECENT_ROWS + 1
             else -> recentWindowStart
         }.coerceIn(0, maxStart)
-        if (targetStart != recentWindowStart) {
-            recentWindowStart = targetStart
-            runCatching {
-                recentScrollState.animateScrollTo(targetStart * recentRowPitchPx)
-            }
+        recentWindowStart = targetStart
+        // Lo scroll automatico del focus può fermarsi a metà di un banner:
+        // riallineiamo sempre la lista al confine della riga, anche quando la
+        // finestra non cambia, così non resta mai uno sliver del banner prima.
+        runCatching {
+            recentScrollState.scrollTo(targetStart * recentRowPitchPx)
         }
     }
 
@@ -1467,8 +1471,8 @@ private fun RecentSearchesPanel(
                 onClick = { onSearchSelected(recentQuery) },
                 modifier = Modifier
                     .fillMaxWidth()
-                    // 36dp come nella versione precedente: le quattro recenti
-                    // entrano tutte sotto la tastiera senza tagliare l'ultima.
+                    // 40dp come nella versione originale: la riga di testo
+                    // entra intera nel Button, senza tagliare i discendenti.
                     .height(SEARCH_RECENT_ROW_HEIGHT)
                     .then(
                         if (index == 0) {
