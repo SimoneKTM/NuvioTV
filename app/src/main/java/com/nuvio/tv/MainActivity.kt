@@ -183,6 +183,7 @@ import com.nuvio.tv.ui.navigation.NuvioNavHost
 import com.nuvio.tv.ui.navigation.Screen
 import com.nuvio.tv.ui.navigation.SectionEntryIntent
 import com.nuvio.tv.ui.navigation.SectionRouteProbeState
+import com.nuvio.tv.ui.navigation.SectionSwitchCue
 import com.nuvio.tv.ui.notifications.NewEpisodeNoticeHost
 import com.nuvio.tv.ui.notifications.NewEpisodeNoticeViewModel
 import com.nuvio.tv.ui.screens.account.AuthQrSignInScreen
@@ -1152,6 +1153,21 @@ class MainActivity : ComponentActivity() {
                             onCheck = newEpisodeViewModel::onAppOpen,
                             onDismiss = newEpisodeViewModel::dismiss
                         ) {
+                            // Breve nero di passaggio tra sezioni: la nuova
+                            // pagina si compone sotto l'overlay, poi lui sfuma.
+                            val sectionSwitchSignal = SectionSwitchCue.counter
+                            var sectionSwitchBlackout by remember { mutableStateOf(false) }
+                            LaunchedEffect(sectionSwitchSignal) {
+                                if (sectionSwitchSignal == 0) return@LaunchedEffect
+                                sectionSwitchBlackout = true
+                                delay(160L)
+                                sectionSwitchBlackout = false
+                            }
+                            val sectionBlackoutAlpha by animateFloatAsState(
+                                targetValue = if (sectionSwitchBlackout) 1f else 0f,
+                                animationSpec = tween(if (sectionSwitchBlackout) 40 else 180),
+                                label = "sectionSwitchBlackout"
+                            )
                             Box(modifier = Modifier.fillMaxSize()) {
                                 CompositionLocalProvider(LocalFluidMode provides fluidModeEnabled) {
                                 if (modernSidebarEnabled) {
@@ -1199,6 +1215,18 @@ class MainActivity : ComponentActivity() {
                                         }
                                     )
                                 }
+                                }
+
+                                // Nero di passaggio: copre tutto (barre
+                                // comprese) finché la nuova sezione non è
+                                // composta; poi sfuma in 180 ms lasciando la
+                                // pagina già pronta.
+                                if (sectionBlackoutAlpha > 0.001f) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .background(Color.Black.copy(alpha = sectionBlackoutAlpha))
+                                    )
                                 }
 
                                 val autoNextOverlay by externalPlaybackTracker.autoNextOverlay.collectAsState()
@@ -2294,8 +2322,10 @@ private fun ModernSidebarScaffold(
 
         // Mini-caricamento durante il nero del ritorno (le barre sono ancora
         // nascoste): segnala che la pagina sta entrando, senza anticipare
-        // rail e barra sezioni.
-        if (chromeLoaderVisible) {
+        // rail e barra sezioni. Solo nelle sezioni con rail/top bar: su
+        // Ricerca, Scopri, Libreria e Live TV non c'è nulla da rivelare e la
+        // rotellina restava sopra lo stato "Nessun risultato".
+        if (chromeLoaderVisible && currentRoute in sectionRoutes) {
             LoadingIndicator(
                 modifier = Modifier.align(Alignment.Center)
             )
@@ -2787,6 +2817,9 @@ private fun navigateToDrawerRoute(
         // hero invece di ripristinare l'ultimo poster rimasto in memoria.
         SectionEntryIntent.requestStartFromHero(targetRoute)
     }
+    // Cambio diretto tra sezioni: lo scaffold mostra un breve nero finché la
+    // nuova pagina non è composta (nasconde i frame intermedi del tab).
+    SectionSwitchCue.triggerIfSectionSwitch(currentRoute, targetRoute)
     navController.navigate(targetRoute) {
         popUpTo(navController.graph.startDestinationId) {
             saveState = true

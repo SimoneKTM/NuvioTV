@@ -189,7 +189,11 @@ interface TmdbApi {
         @Query("year") year: Int? = null,
         @Query("watch_region") watchRegion: String? = null,
         @Query("with_watch_providers") withWatchProviders: String? = null,
-        @Query("with_watch_monetization_types") withWatchMonetizationTypes: String? = null
+        @Query("with_watch_monetization_types") withWatchMonetizationTypes: String? = null,
+        @Query("with_runtime.gte") runtimeGte: Int? = null,
+        @Query("with_runtime.lte") runtimeLte: Int? = null,
+        @Query("with_cast") withCast: String? = null,
+        @Query("without_keywords") withoutKeywords: String? = null
     ): Response<TmdbDiscoverResponse>
 
     @GET("discover/tv")
@@ -213,7 +217,10 @@ interface TmdbApi {
         @Query("with_status") withStatus: String? = null,
         @Query("watch_region") watchRegion: String? = null,
         @Query("with_watch_providers") withWatchProviders: String? = null,
-        @Query("with_watch_monetization_types") withWatchMonetizationTypes: String? = null
+        @Query("with_watch_monetization_types") withWatchMonetizationTypes: String? = null,
+        @Query("with_runtime.gte") runtimeGte: Int? = null,
+        @Query("with_runtime.lte") runtimeLte: Int? = null,
+        @Query("without_keywords") withoutKeywords: String? = null
     ): Response<TmdbDiscoverResponse>
 
     @GET("list/{list_id}")
@@ -274,6 +281,12 @@ interface TmdbApi {
     @GET("tv/{tv_id}/keywords")
     suspend fun getTvKeywords(
         @Path("tv_id") tvId: Int,
+        @Query("api_key") apiKey: String
+    ): Response<TmdbKeywordsResponse>
+
+    @GET("movie/{movie_id}/keywords")
+    suspend fun getMovieKeywords(
+        @Path("movie_id") movieId: Int,
         @Query("api_key") apiKey: String
     ): Response<TmdbKeywordsResponse>
 
@@ -767,7 +780,10 @@ data class TmdbNetworkDetailsResponse(
 
 @JsonClass(generateAdapter = true)
 data class TmdbKeywordsResponse(
-    @Json(name = "results") val results: List<TmdbKeywordItem>? = null
+    @Json(name = "id") val id: Int? = null,
+    /** TV keyword lookups return "results"; movie lookups return "keywords". */
+    @Json(name = "results") val results: List<TmdbKeywordItem>? = null,
+    @Json(name = "keywords") val movieKeywords: List<TmdbKeywordItem>? = null
 )
 
 @JsonClass(generateAdapter = true)

@@ -3,6 +3,9 @@ package com.nuvio.tv.ui.screens.search
 import com.nuvio.tv.domain.model.MetaPreview
 import java.util.Locale
 
+internal const val SEARCH_TYPO_MIN_LENGTH = 5
+internal const val SEARCH_TYPO_MIN_SIMILARITY = 0.82
+
 private val YEAR_REGEX = Regex("""\b(19|20)\d{2}\b""")
 private val SEASON_SUFFIX_REGEX = Regex(
     """\s*[-–:,(]*\s*(?:season|stagione|series|volume|vol|part(?:e)?)\s*[-]?\s*\d{1,3}\s*\)?$""",
@@ -37,6 +40,29 @@ internal fun searchMatchQuality(query: String, title: String): Int {
 }
 
 /**
+ * Person-specific variant of [searchMatchQuality]. A single-word query like
+ * "cranston" must score the same whether it matches a first name ("Cranston
+ * Johnson") or a surname ("Bryan Cranston"), so popularity can pick the famous
+ * person. The title version gives `startsWith` an extra bucket, which made the
+ * obscure actor win just because his name begins with the query.
+ */
+internal fun personMatchQuality(query: String, name: String): Int {
+    val q = searchNormalizeText(query)
+    val n = searchNormalizeText(name)
+    if (q.isEmpty() || n.isEmpty()) return Int.MAX_VALUE
+    val tokens = n.split(' ').filter { it.isNotEmpty() }
+    return when {
+        n == q -> 0
+        tokens.any { it == q } -> 1
+        n.startsWith(q) -> 2
+        tokens.any { it.startsWith(q) } -> 2
+        n.contains(q) -> 3
+        q.split(' ').all { token -> token.isNotEmpty() && n.contains(token) } -> 4
+        else -> 5
+    }
+}
+
+/**
  * Franchise root: shorter titles that are a strict prefix of longer ones
  * (e.g. "dexter" owns "dexter new blood") share one family so sequels can sit
  * in release order under the original.
@@ -61,6 +87,22 @@ internal fun searchReleaseYear(item: MetaPreview): Int? {
         YEAR_REGEX.find(raw)?.value?.toIntOrNull()?.let { return it }
     }
     return null
+}
+
+/**
+ * Every year advertised by an addon item. Series put the last episode date in
+ * [MetaPreview.released] and the full run in [MetaPreview.releaseInfo]:
+ * Breaking Bad is "2013-09-29" + "2008-2013". Strict person matching compares
+ * against TMDB's first-air year, so it must accept 2008 here, not only 2013.
+ */
+internal fun searchReleaseYears(item: MetaPreview): Set<Int> {
+    val years = LinkedHashSet<Int>()
+    listOfNotNull(item.released, item.releaseInfo).forEach { raw ->
+        YEAR_REGEX.findAll(raw).forEach { match ->
+            match.value.toIntOrNull()?.let { years.add(it) }
+        }
+    }
+    return years
 }
 
 /**
@@ -93,6 +135,39 @@ internal fun searchQuerySeason(query: String): Pair<String, Int>? {
     val base = query.substring(0, match.range.first).trim()
     if (base.isEmpty()) return null
     return base to season
+}
+
+/**
+ * Similarity used to recover from small typos ("dextr", "breking bad").
+ * Short queries stay exact-only so common words cannot pull in unrelated titles.
+ */
+internal fun searchTypoSimilarity(query: String, title: String): Double {
+    val q = searchNormalizeText(query)
+    val t = searchNormalizeText(title)
+    if (q.length < SEARCH_TYPO_MIN_LENGTH || t.isEmpty()) return 0.0
+    val longest = maxOf(q.length, t.length)
+    if (longest == 0) return 0.0
+    return 1.0 - levenshteinDistance(q, t).toDouble() / longest
+}
+
+private fun levenshteinDistance(a: String, b: String): Int {
+    var previous = IntArray(b.length + 1) { it }
+    var current = IntArray(b.length + 1)
+    for (i in a.indices) {
+        current[0] = i + 1
+        for (j in b.indices) {
+            val substitution = previous[j] + if (a[i] == b[j]) 0 else 1
+            current[j + 1] = minOf(
+                current[j] + 1,
+                previous[j + 1] + 1,
+                substitution
+            )
+        }
+        val swap = previous
+        previous = current
+        current = swap
+    }
+    return previous[b.length]
 }
 
 internal fun searchNormalizeTitle(name: String): String {

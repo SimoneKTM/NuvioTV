@@ -6,7 +6,10 @@ import com.nuvio.tv.data.remote.api.TmdbApi
 import com.nuvio.tv.data.remote.api.TmdbCollectionPart
 import com.nuvio.tv.data.remote.api.TmdbDiscoverResult
 import com.nuvio.tv.data.remote.api.TmdbMultiSearchResult
+import com.nuvio.tv.data.remote.api.TmdbPersonCreditCast
+import com.nuvio.tv.data.remote.api.TmdbPersonCreditCrew
 import com.nuvio.tv.data.remote.api.TmdbRecommendationResult
+import com.nuvio.tv.data.remote.mood.MoodFilters
 import com.nuvio.tv.domain.model.ContentType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
@@ -31,11 +34,97 @@ private const val MAX_RELATED_TITLES = 3
 private const val MAX_RELATED_CANDIDATES = 8
 private const val MAX_RELATED_COMPANIES = 4
 private const val MAX_RECOMMENDED_RELATED = 3
-private const val MAX_MOVIE_RELATED_CANDIDATES = 3
+/** Recommendations are scanned beyond the first few: spin-offs are not always the most popular. */
+private const val MAX_RECOMMENDED_SCAN = 10
+private const val MAX_MOVIE_RELATED_CANDIDATES = 6
+private const val MIN_MOVIE_KEYWORD_SPIN_OFF_VOTES = 50
 private const val MAX_ANCHOR_CAST = 15
 private const val TMDB_GENRE_DOCUMENTARY = 99
 private const val MAX_EXPANSION_QUERIES = 2
+private const val MAX_PERSON_TITLES = 6
+private const val MAX_PERSON_CAST_NAMES = 4
+private const val MAX_ALT_TITLE_LOOKUPS = 3
+private const val MAX_INTENT_CACHE = 128
+private const val MAX_MOOD_CACHE = 32
+private const val MAX_RECOVERY_QUERIES = 6
 private const val RESOLVE_TIMEOUT_MS = 7_000L
+private const val LOCAL_MOOD_TIMEOUT_MS = 9_000L
+
+private val DIRECTOR_JOBS = setOf("director", "creator", "writer", "screenplay", "story")
+private val PERSON_EXCLUDED_GENRES = setOf(10763, 10764, 10767)
+
+/** TMDB movie genre ids by the Italian labels used by the filter dialog. */
+private val MOOD_MOVIE_GENRES = mapOf(
+    "azione" to 28,
+    "avventura" to 12,
+    "animazione" to 16,
+    "commedia" to 35,
+    "crime" to 80,
+    "documentario" to 99,
+    "dramma" to 18,
+    "famiglia" to 10751,
+    "fantasy" to 14,
+    "guerra" to 10752,
+    "horror" to 27,
+    "mistero" to 9648,
+    "musica" to 10402,
+    "romantico" to 10749,
+    "fantascienza" to 878,
+    "storia" to 36,
+    "thriller" to 53,
+    "western" to 37
+)
+
+/** TV has a different id set; several movie genres have no direct TV equivalent. */
+private val MOOD_TV_GENRES = mapOf(
+    "azione" to 10759,
+    "avventura" to 10759,
+    "animazione" to 16,
+    "commedia" to 35,
+    "crime" to 80,
+    "documentario" to 99,
+    "dramma" to 18,
+    "famiglia" to 10751,
+    "fantasy" to 10765,
+    "guerra" to 10768,
+    "horror" to 9648,
+    "mistero" to 9648,
+    "musica" to 10767,
+    "romantico" to 18,
+    "fantascienza" to 10765,
+    "storia" to 18,
+    "thriller" to 9648,
+    "western" to 37
+)
+
+/** Movie genre id -> closest TV genre id for mood searches. */
+private val MOVIE_TO_TV_GENRE = mapOf(
+    28 to 10759,
+    12 to 10759,
+    14 to 10765,
+    27 to 9648,
+    878 to 10765,
+    10749 to 18,
+    36 to 18,
+    10402 to 10767,
+    10752 to 10768,
+    53 to 9648
+)
+
+/** Provider ids accepted by discover, limited to the services offered by the dialog. */
+private val MOOD_PROVIDER_IDS = mapOf(
+    "netflix" to 8,
+    "amazon prime video" to 119,
+    "disney plus" to 337,
+    "now tv" to 39,
+    "rai play" to 222,
+    "mediaset infinity" to 359,
+    "apple tv plus" to 350,
+    "paramount plus" to 531,
+    "max" to 1899,
+    "crunchyroll" to 283,
+    "timvision" to 109
+)
 
 private val SPIN_OFF_KEYWORDS = setOf("spin off", "spin-off", "prequel")
 private val INSPIRATION_GENRES = linkedMapOf(
@@ -83,6 +172,9 @@ class SearchIntentResolver @Inject constructor(
     private val tmdbSettingsDataStore: TmdbSettingsDataStore
 ) {
     private val cache = ConcurrentHashMap<String, SearchIntent>()
+    private val alternativeTitleCache = ConcurrentHashMap<String, List<String>>()
+    private val localMoodCache = ConcurrentHashMap<String, List<SearchIntentTitle>>()
+    private val personCreditsCache = ConcurrentHashMap<String, List<SearchIntentTitle>>()
 
     suspend fun resolve(query: String): SearchIntent? {
         val trimmed = query.trim()
@@ -102,6 +194,7 @@ class SearchIntentResolver @Inject constructor(
         }
 
         if (resolved != null && resolved.isResolved) {
+            if (cache.size >= MAX_INTENT_CACHE) cache.clear()
             cache[key] = resolved
             return resolved
         }
@@ -197,17 +290,353 @@ class SearchIntentResolver @Inject constructor(
             .map { it.copy(expansionQuery = it.displayTitle) }
     }
 
+    /**
+     * Local reserve for the semantic search. Used when the Edge Function fails:
+     * title queries reuse the TMDB recommendations, while filter-only searches
+     * are mapped to discover (genres, years, runtime, country, providers,
+     * status and excluded keywords). Results are still resolved against addons.
+     */
+    suspend fun localMoodCandidates(
+        query: String,
+        filters: MoodFilters
+    ): List<SearchIntentTitle> {
+        val trimmed = query.trim()
+        if (trimmed.length < MIN_INTENT_QUERY_LENGTH && filters.activeCount == 0) {
+            return emptyList()
+        }
+        if (TMDB_API_KEY.isBlank()) return emptyList()
+        val language = runCatching {
+            tmdbSettingsDataStore.settings.first().language
+        }.getOrDefault("en")
+        val key = "mood|${trimmed.lowercase(Locale.ROOT)}|$language|${filters.hashCode()}"
+        localMoodCache[key]?.let { return it }
+
+        val resolved = try {
+            withTimeoutOrNull(LOCAL_MOOD_TIMEOUT_MS) {
+                buildLocalMoodCandidates(trimmed, filters, language)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }.orEmpty()
+            .distinctBy { "${it.type}:${it.displayNormalized}:${it.year ?: 0}" }
+            .take(MAX_INSPIRATION_TITLES)
+
+        if (resolved.isNotEmpty()) {
+            if (localMoodCache.size >= MAX_MOOD_CACHE) localMoodCache.clear()
+            localMoodCache[key] = resolved
+        }
+        return resolved
+    }
+
+    private suspend fun buildLocalMoodCandidates(
+        query: String,
+        filters: MoodFilters,
+        language: String
+    ): List<SearchIntentTitle> {
+        if (filters.activeCount == 0) {
+            val inspiration = inspirationCandidates(query)
+            if (inspiration.isNotEmpty()) return inspiration
+            val person = findPerson(query, language) ?: return emptyList()
+            return personTitles(person, language).take(MAX_INSPIRATION_TITLES)
+        }
+
+        val types = when {
+            filters.mediaTypes.contains("movie") && !filters.mediaTypes.contains("tv") ->
+                listOf("movie")
+            filters.mediaTypes.contains("tv") && !filters.mediaTypes.contains("movie") ->
+                listOf("tv")
+            else -> listOf("movie", "tv")
+        }
+        val castNames = filters.cast
+            .flatMap { it.split(",") }
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinctBy { searchNormalizeText(it) }
+            .take(MAX_PERSON_CAST_NAMES)
+        if (castNames.isNotEmpty()) {
+            return castFilteredTitles(castNames, types, filters, language)
+        }
+
+        val anchor = if (query.length >= MIN_INTENT_QUERY_LENGTH) {
+            findTitleAnchor(query, language)
+        } else {
+            null
+        }
+        val anchorGenres = if (anchor != null) {
+            genresFor(anchor, language)
+        } else {
+            emptyList()
+        }
+        val (textMovieGenres, textTvGenres) = queryGenreIds(query)
+        val movieGenres = filtersGenreIds(filters.genres, MOOD_MOVIE_GENRES)
+        val tvGenres = filtersGenreIds(filters.genres, MOOD_TV_GENRES)
+        val providerIds = filters.providers.mapNotNull { value ->
+            MOOD_PROVIDER_IDS[searchNormalizeText(value)]
+        }.distinct()
+        val withoutKeywords = keywordIdsFor(filters.excludeTags)
+        val watchRegion = filters.country?.takeIf { it.isNotBlank() } ?: "IT"
+
+        val discovered = coroutineScope {
+            types.map { mediaType ->
+                async {
+                    val genreIds = when {
+                        filters.genres.isNotEmpty() -> {
+                            if (mediaType == "movie") movieGenres else tvGenres
+                        }
+                        anchor != null && anchor.mediaType == mediaType -> anchorGenres
+                        else -> {
+                            if (mediaType == "movie") textMovieGenres else textTvGenres
+                        }
+                    }
+                    discoverMoodTitles(
+                        mediaType = mediaType,
+                        genreIds = genreIds,
+                        filters = filters,
+                        providerIds = providerIds,
+                        withoutKeywords = withoutKeywords,
+                        watchRegion = watchRegion,
+                        language = language
+                    )
+                }
+            }.awaitAll().flatten()
+        }
+
+        return discovered
+            .distinctBy { "${it.type}:${it.displayNormalized}:${it.year ?: 0}" }
+            .sortedWith(
+                compareByDescending<SearchIntentTitle> { it.fame }
+                    .thenByDescending { it.year ?: 0 }
+            )
+            .take(MAX_INSPIRATION_TITLES)
+    }
+
+    private suspend fun castFilteredTitles(
+        castNames: List<String>,
+        types: List<String>,
+        filters: MoodFilters,
+        language: String
+    ): List<SearchIntentTitle> {
+        val people = castNames.mapNotNull { name -> findPerson(name, language) }
+            .distinctBy { it.id }
+        if (people.isEmpty()) return emptyList()
+        val perPerson = people.map { person ->
+            personTitles(person, language).associateBy {
+                "${it.type}:${it.displayNormalized}:${it.year ?: 0}"
+            }
+        }
+        val merged = if (perPerson.size == 1) {
+            perPerson.first().values.toList()
+        } else {
+            val commonKeys = perPerson.map { it.keys }.reduce { acc, keys -> acc intersect keys }
+            perPerson.first().filterKeys { it in commonKeys }.values.toList()
+        }
+        val allowedTypes = types.mapTo(mutableSetOf()) { if (it == "movie") ContentType.MOVIE else ContentType.SERIES }
+        return merged
+            .filter { it.type == null || it.type in allowedTypes }
+            .filter { title ->
+                (filters.yearMin == null || (title.year ?: Int.MIN_VALUE) >= filters.yearMin) &&
+                    (filters.yearMax == null || (title.year ?: Int.MAX_VALUE) <= filters.yearMax)
+            }
+            .sortedByDescending { it.fame }
+            .take(MAX_INSPIRATION_TITLES)
+    }
+
+    private suspend fun discoverMoodTitles(
+        mediaType: String,
+        genreIds: List<Int>,
+        filters: MoodFilters,
+        providerIds: List<Int>,
+        withoutKeywords: List<Int>,
+        watchRegion: String,
+        language: String
+    ): List<SearchIntentTitle> {
+        val genres = genreIds.distinct().take(4).joinToString("|").takeIf { it.isNotBlank() }
+        val providers = providerIds.take(4).joinToString("|").takeIf { it.isNotBlank() }
+        val excluded = withoutKeywords.distinct().joinToString(",").takeIf { it.isNotBlank() }
+        val yearMin = filters.yearMin?.let { "$it-01-01" }
+        val yearMax = filters.yearMax?.let { "$it-12-31" }
+        val results = safeCall {
+            when (mediaType) {
+                "movie" -> tmdbApi.discoverMovies(
+                    apiKey = TMDB_API_KEY,
+                    language = language,
+                    page = 1,
+                    sortBy = "popularity.desc",
+                    voteCountGte = MIN_ANCHOR_VOTES,
+                    withGenres = genres,
+                    releaseDateGte = yearMin,
+                    releaseDateLte = yearMax,
+                    runtimeGte = filters.runtimeMin,
+                    runtimeLte = filters.runtimeMax,
+                    withOriginCountry = filters.country,
+                    watchRegion = watchRegion.takeIf { providers != null },
+                    withWatchProviders = providers,
+                    withoutKeywords = excluded
+                ).body()?.results
+                else -> tmdbApi.discoverTv(
+                    apiKey = TMDB_API_KEY,
+                    language = language,
+                    page = 1,
+                    sortBy = "popularity.desc",
+                    voteCountGte = MIN_ANCHOR_VOTES,
+                    withGenres = genres,
+                    firstAirDateGte = yearMin,
+                    firstAirDateLte = yearMax,
+                    runtimeGte = filters.runtimeMin,
+                    runtimeLte = filters.runtimeMax,
+                    withOriginCountry = filters.country,
+                    withStatus = filters.seriesStatus.takeIf { it.isNotEmpty() }?.joinToString("|"),
+                    watchRegion = watchRegion.takeIf { providers != null },
+                    withWatchProviders = providers,
+                    withoutKeywords = excluded
+                ).body()?.results
+            }
+        }.orEmpty()
+        return results.mapNotNull { it.toIntentTitle(mediaType) }
+    }
+
+    private suspend fun findTitleAnchor(query: String, language: String): IntentCandidate? {
+        val multi = safeCall {
+            tmdbApi.searchMulti(TMDB_API_KEY, query, language).body()?.results
+        }.orEmpty()
+        val candidates = multi.mapNotNull { it.toCandidate(query) }
+        val exact = candidates
+            .filter { it.quality <= 1 && it.votes >= MIN_ANCHOR_VOTES }
+            .minWithOrNull(compareBy<IntentCandidate> { -it.votes }.thenBy { it.quality })
+        return exact ?: fuzzyAnchor(candidates, query)
+    }
+
+    private suspend fun findPerson(name: String, language: String): PersonCandidate? {
+        val multi = safeCall {
+            tmdbApi.searchMulti(TMDB_API_KEY, name, language).body()?.results
+        }.orEmpty()
+        return multi.mapNotNull { it.toPersonCandidate(name) }
+            .minWithOrNull(
+                compareBy<PersonCandidate> { it.quality }
+                    .thenByDescending { it.popularity }
+            )
+    }
+
+    private suspend fun genresFor(anchor: IntentCandidate, language: String): List<Int> =
+        safeCall {
+            when (anchor.mediaType) {
+                "tv" -> tmdbApi.getTvDetails(anchor.tmdbId, TMDB_API_KEY, language)
+                    .body()?.genres
+                else -> tmdbApi.getMovieDetails(anchor.tmdbId, TMDB_API_KEY, language)
+                    .body()?.genres
+            }
+        }.orEmpty().map { it.id }.distinct()
+
+    private fun filtersGenreIds(names: List<String>, mapping: Map<String, Int>): List<Int> =
+        names.mapNotNull { mapping[searchNormalizeText(it)] }.distinct()
+
+    private fun queryGenreIds(query: String): Pair<List<Int>, List<Int>> {
+        val normalized = searchNormalizeText(query)
+        if (normalized.isEmpty()) return emptyList<Int>() to emptyList()
+        val movie = INSPIRATION_GENRES.entries
+            .filter { (term, _) -> normalized.contains(searchNormalizeText(term)) }
+            .map { it.value }
+            .distinct()
+        val tv = movie.mapNotNull { MOVIE_TO_TV_GENRE[it] }.distinct()
+        return movie to tv
+    }
+
+    private suspend fun keywordIdsFor(tags: List<String>): List<Int> = coroutineScope {
+        tags
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinctBy { searchNormalizeText(it) }
+            .map { tag ->
+                async {
+                    safeCall {
+                        tmdbApi.searchKeywords(TMDB_API_KEY, tag).body()
+                            ?.results?.firstOrNull()?.id
+                    }
+                }
+            }
+            .awaitAll()
+            .filterNotNull()
+    }
+
+    private suspend fun personTitles(
+        person: PersonCandidate,
+        language: String
+    ): List<SearchIntentTitle> {
+        val key = "${person.id}|$language"
+        personCreditsCache[key]?.let { return it }
+        val credits = safeCall {
+            tmdbApi.getPersonCombinedCredits(person.id, TMDB_API_KEY, language).body()
+        } ?: return emptyList()
+        val titles = buildList {
+            credits.cast.orEmpty().forEach { add(it.toPersonIntentTitle()) }
+            credits.crew.orEmpty()
+                .filter { crew -> crew.job?.trim()?.lowercase(Locale.ROOT) in DIRECTOR_JOBS }
+                .forEach { add(it.toPersonIntentTitle()) }
+        }
+            .filterNotNull()
+            .filter { it.fame >= MIN_ANCHOR_VOTES }
+            .distinctBy { "${it.type}:${it.displayNormalized}:${it.year ?: 0}" }
+            .sortedByDescending { it.fame }
+            .take(MAX_PERSON_TITLES)
+        if (titles.isNotEmpty()) {
+            personCreditsCache[key] = titles
+        }
+        return titles
+    }
+
     private suspend fun buildIntent(query: String, language: String): SearchIntent? {
         val multi = safeCall {
             tmdbApi.searchMulti(TMDB_API_KEY, query, language).body()?.results
         }.orEmpty()
 
         val candidates = multi.mapNotNull { it.toCandidate(query) }
-        val anchor = candidates
-            .filter { it.quality <= 1 }
+        val exactAnchor = candidates
+            .filter { it.quality <= 1 && it.votes >= MIN_ANCHOR_VOTES }
             .minWithOrNull(compareBy<IntentCandidate> { -it.votes }.thenBy { it.quality })
-            ?: return null
-        if (anchor.votes < MIN_ANCHOR_VOTES) return null
+        // Exact person names are unambiguous ("Bryan Cranston"): do not spend
+        // recovery calls first when the person endpoint can answer immediately.
+        val exactPerson = multi.mapNotNull { it.toPersonCandidate(query) }
+            .filter { it.quality == 0 }
+            .maxByOrNull { it.popularity }
+        if (exactAnchor == null && exactPerson != null) {
+            return buildPersonIntent(exactPerson, query, language)
+        }
+
+        // A wrong letter should not lose the whole franchise. TMDB itself is not
+        // fuzzy, so recovery retries the tokens/prefixes and matches the full
+        // query against what comes back.
+        var searchResults = multi
+        var typoAnchor = if (exactAnchor == null) fuzzyAnchor(candidates, query) else null
+        if (exactAnchor == null && typoAnchor == null) {
+            val recovered = recoverSearchResults(query, language)
+            if (recovered.isNotEmpty()) {
+                searchResults = multi + recovered
+                typoAnchor = fuzzyAnchor(
+                    recovered.mapNotNull { it.toCandidate(query) },
+                    query
+                )
+            }
+        }
+        val anchor = exactAnchor ?: typoAnchor
+        if (anchor == null) {
+            // "Bryan Cranston", "Vince Gilligan": with no title match, treat an
+            // exact/prefix person name as a filmography search.
+            val person = searchResults.mapNotNull { it.toPersonCandidate(query) }
+                .minWithOrNull(
+                    compareBy<PersonCandidate> { it.quality }
+                        .thenByDescending { it.popularity }
+                )
+            if (person != null) return buildPersonIntent(person, query, language)
+            return null
+        }
+        if (typoAnchor != null) {
+            android.util.Log.d(
+                "SearchIntentResolver",
+                "typo anchor query='$query' title='${typoAnchor.title}' votes=${typoAnchor.votes}"
+            )
+        }
 
         // Group A: main titles the query points at. The threshold follows the
         // anchor's fame so obscure namesakes cannot ride along with a famous show.
@@ -217,6 +646,9 @@ class SearchIntentResolver @Inject constructor(
         )
         val primaryPool = LinkedHashMap<String, IntentCandidate>()
         candidates.forEach { primaryPool[it.key] = it }
+        // A recovered typo anchor is not in the literal search payload: add it so
+        // the main title still opens the block ahead of its recommendations.
+        primaryPool[anchor.key] = anchor
         val (recommendations, similarTitles, genreSimilarTitles) = coroutineScope {
             val recommendationsJob = async { recommendationsFor(anchor, query, language) }
             val similarJob = async { similarTitlesFor(anchor, query, language) }
@@ -226,10 +658,15 @@ class SearchIntentResolver @Inject constructor(
         recommendations.forEach { primaryPool.putIfAbsent(it.key, it) }
 
         val primaryCandidates = primaryPool.values
-            .filter { it.quality <= 1 && it.votes >= primaryThreshold }
-            .sortedWith(compareBy<IntentCandidate> { it.quality }.thenByDescending { it.votes })
+            .filter { it.quality <= 1 || it.key == anchor.key }
+            .filter { it.votes >= primaryThreshold || it.key == anchor.key }
+            .sortedWith(
+                compareBy<IntentCandidate> { if (it.key == anchor.key) 0 else 1 }
+                    .thenBy { it.quality }
+                    .thenByDescending { it.votes }
+            )
             .take(MAX_PRIMARY_TITLES)
-        val primary = primaryCandidates.map { it.toIntentTitle() }
+        val primary = enrichPrimaryTitles(primaryCandidates)
 
         val excluded = (primaryCandidates + anchor).mapTo(mutableSetOf()) { it.key }
         val inspiration = (genreSimilarTitles + recommendations + similarTitles)
@@ -256,16 +693,16 @@ class SearchIntentResolver @Inject constructor(
                 fame[normalized] = votes
             }
         }
-        multi.forEach { result ->
+        searchResults.forEach { result ->
             val votes = result.voteCount ?: 0
             register(result.title, votes)
             register(result.name, votes)
             register(result.originalTitle, votes, alias = true)
             register(result.originalName, votes, alias = true)
         }
-        primaryCandidates.forEach { candidate ->
-            register(candidate.title, candidate.votes)
-            register(candidate.originalTitle, candidate.votes, alias = true)
+        primary.forEach { entry ->
+            register(entry.displayTitle, entry.fame)
+            entry.aliases.forEach { register(it, entry.fame, alias = true) }
         }
         related.forEach { entry ->
             register(entry.displayTitle, entry.fame)
@@ -279,6 +716,137 @@ class SearchIntentResolver @Inject constructor(
             inspiration = inspiration,
             expansionQueries = expansionQueries,
             fameByTitle = fame
+        )
+    }
+
+    private fun fuzzyAnchor(candidates: List<IntentCandidate>, query: String): IntentCandidate? =
+        candidates.asSequence()
+            .filter { it.votes >= MIN_ANCHOR_VOTES }
+            .map { candidate -> candidate to searchTypoSimilarity(query, candidate.title) }
+            .filter { (_, similarity) -> similarity >= SEARCH_TYPO_MIN_SIMILARITY }
+            .maxWithOrNull(
+                compareBy<Pair<IntentCandidate, Double>> { it.second }
+                    .thenBy { it.first.votes }
+            )
+            ?.first
+
+    /**
+     * TMDB search is not fuzzy: "dextr" or "breking bad" return no usable title.
+     * Retry a few deduped token/prefix variants and merge what comes back. The
+     * caller still matches the *full* query against these candidates with
+     * [searchTypoSimilarity], so a partial match (e.g. the token "bad") cannot
+     * become an anchor unless the whole query looks like the title.
+     */
+    private suspend fun recoverSearchResults(
+        query: String,
+        language: String
+    ): List<TmdbMultiSearchResult> {
+        val normalized = searchNormalizeText(query)
+        if (normalized.length < SEARCH_TYPO_MIN_LENGTH) return emptyList()
+        val tokens = normalized.split(" ")
+            .filter { it.length >= MIN_INTENT_QUERY_LENGTH }
+        val variants = linkedSetOf<String>()
+        fun addVariant(value: String) {
+            val trimmed = value.trim()
+            val key = searchNormalizeText(trimmed)
+            if (key.isNotEmpty() && key != normalized) variants.add(trimmed)
+        }
+        // Drop the final character: "dextr" -> "dext", which TMDB can prefix-match.
+        addVariant(normalized.dropLast(1))
+        tokens.sortedByDescending { it.length }.forEach { token ->
+            addVariant(token)
+            if (token.length >= 6) addVariant(token.dropLast(1))
+        }
+        if (variants.isEmpty()) return emptyList()
+
+        return coroutineScope {
+            variants
+                .take(MAX_RECOVERY_QUERIES)
+                .map { variant ->
+                    async {
+                        safeCall {
+                            tmdbApi.searchMulti(TMDB_API_KEY, variant, language)
+                                .body()?.results
+                        }.orEmpty()
+                    }
+                }
+                .awaitAll()
+                .flatten()
+                .distinctBy { "${it.mediaType}:${it.id}" }
+        }
+    }
+
+    /**
+     * Adds TMDB alternative titles to the first few primary cards. Catalogs often
+     * ship the original/English name while TMDB shows the localized one, so the
+     * aliases let both copies join the same saga instead of splitting the block.
+     */
+    private suspend fun enrichPrimaryTitles(
+        candidates: List<IntentCandidate>
+    ): List<SearchIntentTitle> = coroutineScope {
+        candidates.mapIndexed { index, candidate ->
+            async {
+                val alternatives = if (index < MAX_ALT_TITLE_LOOKUPS) {
+                    alternativeTitlesFor(candidate)
+                } else {
+                    emptyList()
+                }
+                candidate.toIntentTitle(aliases = alternatives)
+            }
+        }.awaitAll()
+    }
+
+    private suspend fun alternativeTitlesFor(candidate: IntentCandidate): List<String> {
+        alternativeTitleCache[candidate.key]?.let { return it }
+        val titles = safeCall {
+            when (candidate.mediaType) {
+                "tv" -> tmdbApi.getTvAlternativeTitles(candidate.tmdbId, TMDB_API_KEY)
+                    .body()?.tvTitles
+                else -> tmdbApi.getMovieAlternativeTitles(candidate.tmdbId, TMDB_API_KEY)
+                    .body()?.movieTitles
+            }
+        }.orEmpty()
+            .sortedBy { countryPriority(it.countryCode) }
+            .mapNotNull { it.title?.trim() }
+            .filter { it.length >= MIN_INTENT_QUERY_LENGTH }
+            .distinctBy { searchNormalizeText(it) }
+            .take(4)
+        alternativeTitleCache[candidate.key] = titles
+        return titles
+    }
+
+    /**
+     * Person query ("Bryan Cranston", "Vince Gilligan"): the top filmography
+     * entries become the primary block, so the same first-block ordering used by
+     * sagas applies, and the titles are queried against the installed addons.
+     */
+    private suspend fun buildPersonIntent(
+        person: PersonCandidate,
+        query: String,
+        language: String
+    ): SearchIntent? {
+        val titles = personTitles(person, language)
+        if (titles.isEmpty()) return null
+
+        val fame = HashMap<String, Int>()
+        titles.forEach { entry ->
+            fame[entry.displayNormalized] = maxOf(fame[entry.displayNormalized] ?: 0, entry.fame)
+            entry.aliases.forEach { alias ->
+                fame[alias] = maxOf(fame[alias] ?: 0, entry.fame)
+            }
+        }
+        android.util.Log.d(
+            "SearchIntentResolver",
+            "person intent query='$query' person='${person.name}' titles=${titles.map { it.displayTitle }}"
+        )
+        return SearchIntent(
+            query = query,
+            primary = titles,
+            expansionQueries = titles.map { it.displayTitle }
+                .filter { !it.equals(query, ignoreCase = true) }
+                .distinctBy { searchNormalizeText(it) },
+            fameByTitle = fame,
+            strictPrimaryMatching = true
         )
     }
 
@@ -379,7 +947,14 @@ class SearchIntentResolver @Inject constructor(
             // multi, verificando che condividano il cast (es. El Camino).
             val (recommended, movies, byCompany) = coroutineScope {
                 val recommendedJob = async {
-                    relatedByRecommendedSpinOffs(recommendations, excluded)
+                    relatedByRecommendedSpinOffs(
+                        recommendations = recommendations,
+                        anchorTitle = anchor.title,
+                        anchorCast = cast,
+                        anchorCompanyIds = companies.toSet(),
+                        language = language,
+                        excluded = excluded
+                    )
                 }
                 val moviesJob = async {
                     relatedMovieSpinOffs(
@@ -445,17 +1020,35 @@ class SearchIntentResolver @Inject constructor(
      * prequel o sequel: è il caso di Better Call Saul per Breaking Bad, che il
      * discover per casa di produzione non trova perché è fuori dai primi
      * candidati ordinati per popolarità.
+     *
+     * Il solo keyword "spin-off" non basta: The Penguin è uno spin-off di The
+     * Batman ma compare tra le raccomandazioni di Better Call Saul. Il titolo
+     * entra solo se condivide cast, casa di produzione o parte del nome con
+     * l'anchor, così non trascina espansioni fuori universo.
      */
     private suspend fun relatedByRecommendedSpinOffs(
         recommendations: List<IntentCandidate>,
+        anchorTitle: String,
+        anchorCast: List<String>,
+        anchorCompanyIds: Set<Int>,
+        language: String,
         excluded: Set<String>
     ): List<SearchIntentTitle> = coroutineScope {
+        val anchorKey = searchNormalizeTitle(anchorTitle)
+        val anchorCastNames = anchorCast
+            .asSequence()
+            .map { it.trim().lowercase(Locale.ROOT) }
+            .filter { it.isNotEmpty() }
+            .take(MAX_ANCHOR_CAST)
+            .toSet()
+        val anchorCompanies = anchorCompanyIds.filter { it > 0 }.toSet()
+
         recommendations
             .asSequence()
             .filter { it.mediaType == "tv" }
             .filter { "tv:${it.tmdbId}" !in excluded }
             .filter { it.votes >= MIN_ANCHOR_VOTES }
-            .take(MAX_RECOMMENDED_RELATED)
+            .take(MAX_RECOMMENDED_SCAN)
             .toList()
             .map { candidate ->
                 async {
@@ -466,11 +1059,32 @@ class SearchIntentResolver @Inject constructor(
                     val isSpinOff = keywords.any { keyword ->
                         keyword.name?.trim()?.lowercase(Locale.ROOT) in SPIN_OFF_KEYWORDS
                     }
-                    candidate.takeIf { isSpinOff }
+                    if (!isSpinOff) return@async null
+
+                    val candidateKey = searchNormalizeTitle(candidate.title)
+                    val titleLinked = anchorKey.isNotEmpty() &&
+                        candidateKey.isNotEmpty() &&
+                        (candidateKey.contains(anchorKey) || anchorKey.contains(candidateKey))
+                    val hasSharedCast = !titleLinked && safeCall {
+                        tmdbApi.getTvCredits(candidate.tmdbId, TMDB_API_KEY, language)
+                            .body()?.cast
+                    }.orEmpty().any { member ->
+                        member.name?.trim()?.lowercase(Locale.ROOT)
+                            ?.let { it in anchorCastNames } == true
+                    }
+                    val sharesCompany = !titleLinked &&
+                        !hasSharedCast &&
+                        anchorCompanies.isNotEmpty() &&
+                        safeCall {
+                            tmdbApi.getTvDetails(candidate.tmdbId, TMDB_API_KEY, language)
+                                .body()?.productionCompanies
+                        }.orEmpty().any { it.id in anchorCompanies }
+                    candidate.takeIf { titleLinked || hasSharedCast || sharesCompany }
                 }
             }
             .awaitAll()
             .filterNotNull()
+            .take(MAX_RECOMMENDED_RELATED)
             .map { it.toIntentTitle(expansionQuery = it.title) }
     }
 
@@ -489,7 +1103,7 @@ class SearchIntentResolver @Inject constructor(
         excluded: Set<String>
     ): List<SearchIntentTitle> {
         val anchorKey = searchNormalizeTitle(anchor.title)
-        if (anchorKey.isEmpty() || anchorCast.isEmpty()) return emptyList()
+        if (anchorKey.isEmpty()) return emptyList()
         val anchorCastNames = anchorCast
             .asSequence()
             .map { it.trim().lowercase(Locale.ROOT) }
@@ -501,8 +1115,12 @@ class SearchIntentResolver @Inject constructor(
             .filter { it.mediaType == "movie" }
             .filter { "movie:${it.tmdbId}" !in excluded }
             .filter { it.votes >= MIN_ANCHOR_VOTES }
-            .filter { searchNormalizeTitle(it.title).contains(anchorKey) }
             .distinctBy { it.tmdbId }
+            .sortedWith(
+                compareByDescending<IntentCandidate> {
+                    searchNormalizeTitle(it.title).contains(anchorKey)
+                }.thenByDescending { it.votes }
+            )
             .take(MAX_MOVIE_RELATED_CANDIDATES)
             .toList()
         if (movieCandidates.isEmpty()) return emptyList()
@@ -527,7 +1145,20 @@ class SearchIntentResolver @Inject constructor(
                             member.name?.trim()?.lowercase(Locale.ROOT)
                                 ?.let { it in anchorCastNames } == true
                         }
-                        candidate to shared
+                        val hasSpinOffKeyword = safeCall {
+                            tmdbApi.getMovieKeywords(candidate.tmdbId, TMDB_API_KEY)
+                                .body()?.movieKeywords
+                        }.orEmpty().any { keyword ->
+                            keyword.name?.trim()?.lowercase(Locale.ROOT) in SPIN_OFF_KEYWORDS
+                        }
+                        val titleContains = searchNormalizeTitle(candidate.title).contains(anchorKey)
+                        val accepted = (titleContains && (shared > 0 || hasSpinOffKeyword)) ||
+                            (hasSpinOffKeyword && candidate.votes >= MIN_MOVIE_KEYWORD_SPIN_OFF_VOTES)
+                        if (!accepted) {
+                            null
+                        } else {
+                            MovieSpinOffScore(candidate, shared, hasSpinOffKeyword, titleContains)
+                        }
                     }
                 }
             }.awaitAll()
@@ -535,13 +1166,22 @@ class SearchIntentResolver @Inject constructor(
 
         return scored
             .filterNotNull()
-            .filter { (_, shared) -> shared > 0 }
             .sortedWith(
-                compareByDescending<Pair<IntentCandidate, Int>> { it.second }
-                    .thenByDescending { it.first.votes }
+                compareByDescending<MovieSpinOffScore> { it.titleContains }
+                    .thenByDescending { it.sharedCast }
+                    .thenByDescending { it.hasSpinOffKeyword }
+                    .thenByDescending { it.candidate.votes }
             )
-            .map { (candidate, _) -> candidate.toIntentTitle(expansionQuery = candidate.title) }
+            .take(MAX_RELATED_TITLES)
+            .map { it.candidate.toIntentTitle(expansionQuery = it.candidate.title) }
     }
+
+    private data class MovieSpinOffScore(
+        val candidate: IntentCandidate,
+        val sharedCast: Int,
+        val hasSpinOffKeyword: Boolean,
+        val titleContains: Boolean
+    )
 
     private suspend fun relatedByCompany(
         mediaType: String,
@@ -658,26 +1298,24 @@ class SearchIntentResolver @Inject constructor(
         language: String
     ): List<String> {
         val queries = linkedSetOf<String>()
+        val queryKey = searchNormalizeTitle(query)
+        val anchorKey = searchNormalizeTitle(anchor.title)
+        // A typo query needs the corrected title, otherwise the addons never see
+        // what TMDB actually resolved.
+        if (anchorKey.isNotEmpty() && anchorKey != queryKey) {
+            queries.add(anchor.title)
+        }
         related.forEach { entry ->
             entry.expansionQuery?.let { queries.add(it) }
         }
-        if (queries.isEmpty()) {
+        if (queries.size < MAX_EXPANSION_QUERIES) {
             val original = anchor.originalTitle
             if (!original.isNullOrBlank() &&
-                searchNormalizeTitle(original) != searchNormalizeTitle(anchor.title)
+                searchNormalizeTitle(original) != anchorKey
             ) {
                 queries.add(original)
             }
-            val alternatives = safeCall {
-                when (anchor.mediaType) {
-                    "tv" -> tmdbApi.getTvAlternativeTitles(anchor.tmdbId, TMDB_API_KEY).body()?.tvTitles
-                    else -> tmdbApi.getMovieAlternativeTitles(anchor.tmdbId, TMDB_API_KEY).body()?.movieTitles
-                }
-            }.orEmpty()
-            alternatives
-                .sortedBy { countryPriority(it.countryCode) }
-                .mapNotNull { it.title }
-                .forEach { queries.add(it) }
+            alternativeTitlesFor(anchor).forEach { queries.add(it) }
         }
 
         return queries
@@ -706,6 +1344,13 @@ class SearchIntentResolver @Inject constructor(
     }
 }
 
+private data class PersonCandidate(
+    val id: Int,
+    val name: String,
+    val popularity: Double,
+    val quality: Int
+)
+
 private data class IntentCandidate(
     val tmdbId: Int,
     val mediaType: String,
@@ -720,16 +1365,25 @@ private data class IntentCandidate(
     val type: ContentType
         get() = if (mediaType == "tv") ContentType.SERIES else ContentType.MOVIE
 
-    fun toIntentTitle(expansionQuery: String? = null): SearchIntentTitle {
+    fun toIntentTitle(
+        expansionQuery: String? = null,
+        aliases: List<String> = emptyList()
+    ): SearchIntentTitle {
         val display = searchNormalizeTitle(title)
         val original = searchNormalizeTitle(originalTitle.orEmpty())
-        val aliases = buildList {
+        val mergedAliases = buildList {
             if (original.isNotEmpty() && original != display) add(original)
+            aliases.forEach { alias ->
+                val normalized = searchNormalizeTitle(alias)
+                if (normalized.isNotEmpty() && normalized != display && normalized !in this) {
+                    add(normalized)
+                }
+            }
         }
         return SearchIntentTitle(
             displayTitle = title,
             displayNormalized = display,
-            aliases = aliases,
+            aliases = mergedAliases,
             year = year,
             type = type,
             fame = votes,
@@ -750,6 +1404,65 @@ private fun TmdbMultiSearchResult.toCandidate(query: String): IntentCandidate? {
         year = (if (type == "tv") firstAirDate else releaseDate)?.take(4)?.toIntOrNull(),
         votes = voteCount ?: 0,
         quality = searchMatchQuality(query, clean)
+    )
+}
+
+private fun TmdbMultiSearchResult.toPersonCandidate(query: String): PersonCandidate? {
+    if (mediaType != "person") return null
+    val clean = name?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val quality = personMatchQuality(query, clean)
+    if (quality > 2) return null
+    return PersonCandidate(
+        id = id,
+        name = clean,
+        popularity = popularity ?: 0.0,
+        quality = quality
+    )
+}
+
+private fun TmdbPersonCreditCast.toPersonIntentTitle(): SearchIntentTitle? {
+    if (mediaType != "movie" && mediaType != "tv") return null
+    if (genreIds.orEmpty().any { it in PERSON_EXCLUDED_GENRES }) return null
+    return personIntentTitle(
+        title = title ?: name,
+        originalTitle = originalTitle ?: originalName,
+        mediaType = mediaType,
+        date = releaseDate ?: firstAirDate,
+        votes = voteCount ?: 0
+    )
+}
+
+private fun TmdbPersonCreditCrew.toPersonIntentTitle(): SearchIntentTitle? {
+    if (mediaType != "movie" && mediaType != "tv") return null
+    if (genreIds.orEmpty().any { it in PERSON_EXCLUDED_GENRES }) return null
+    return personIntentTitle(
+        title = title ?: name,
+        originalTitle = originalTitle ?: originalName,
+        mediaType = mediaType,
+        date = releaseDate ?: firstAirDate,
+        votes = voteCount ?: 0
+    )
+}
+
+private fun personIntentTitle(
+    title: String?,
+    originalTitle: String?,
+    mediaType: String?,
+    date: String?,
+    votes: Int
+): SearchIntentTitle? {
+    val display = title?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val displayNormalized = searchNormalizeTitle(display)
+    return SearchIntentTitle(
+        displayTitle = display,
+        displayNormalized = displayNormalized,
+        aliases = listOfNotNull(originalTitle)
+            .map { searchNormalizeTitle(it) }
+            .filter { it.isNotEmpty() && it != displayNormalized },
+        year = date?.take(4)?.toIntOrNull(),
+        type = if (mediaType == "tv") ContentType.SERIES else ContentType.MOVIE,
+        fame = votes,
+        expansionQuery = display
     )
 }
 

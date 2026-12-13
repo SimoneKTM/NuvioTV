@@ -1201,14 +1201,20 @@ private fun MetaDetailsContent(
         }
     }
 
-    // Pre-compute cast members to avoid recomputation in lazy scope
+    // Creator/director/writer and cast share one row: keep everyone even when
+    // TMDB has no profile photo (the card falls back to initials) and remove
+    // duplicates by person, so a creator is not repeated as normal cast.
     val castMembersToShow = remember(meta.castMembers, meta.cast) {
         val members = if (meta.castMembers.isNotEmpty()) {
             meta.castMembers
         } else {
             meta.cast.map { name -> MetaCastMember(name = name) }
         }
-        members.filter { !it.photo.isNullOrBlank() }
+        members
+            .filter { it.name.isNotBlank() }
+            .distinctBy { member ->
+                member.tmdbId?.toString() ?: member.name.trim().lowercase()
+            }
     }
 
     fun isLeadCreditRole(role: String?): Boolean {
@@ -1230,20 +1236,17 @@ private fun MetaDetailsContent(
     }
 
     val normalCastMembers = remember(castMembersToShow, directorWriterMembers) {
-        val leadingKeys = directorWriterMembers.map {
-            listOf(
-                it.tmdbId?.toString().orEmpty(),
-                it.name.trim().lowercase(),
-                it.character.orEmpty().trim().lowercase()
-            ).joinToString("|")
+        val leadingPersonKeys = directorWriterMembers.map { member ->
+            member.tmdbId?.toString() ?: member.name.trim().lowercase()
         }.toSet()
-        castMembersToShow.filterNot {
-            isLeadCreditRole(it.character) && listOf(
-                it.tmdbId?.toString().orEmpty(),
-                it.name.trim().lowercase(),
-                it.character.orEmpty().trim().lowercase()
-            ).joinToString("|") in leadingKeys
-        }
+        castMembersToShow
+            .filterNot { member ->
+                val key = member.tmdbId?.toString() ?: member.name.trim().lowercase()
+                key in leadingPersonKeys
+            }
+            .distinctBy { member ->
+                member.tmdbId?.toString() ?: member.name.trim().lowercase()
+            }
     }
     val isTvShow = remember(meta.type, meta.apiType) {
         meta.type == ContentType.SERIES ||

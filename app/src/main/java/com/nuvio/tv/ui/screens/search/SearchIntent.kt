@@ -29,13 +29,24 @@ data class SearchIntentTitle(
     val fame: Int = 0,
     val expansionQuery: String? = null
 ) {
-    fun matches(item: MetaPreview): Boolean {
+    fun matches(item: MetaPreview, strict: Boolean = false): Boolean {
         val normalized = searchNormalizeTitle(item.name)
         if (normalized.isEmpty()) return false
-        if (normalized == displayNormalized) return true
-        if (normalized !in aliases) return false
-        val itemYear = searchReleaseYear(item)
-        if (year != null && itemYear != null && itemYear != year) return false
+        if (normalized == displayNormalized) {
+            // Title searches keep the historical loose display-name match: the
+            // addon copy can carry a slightly different year. Person searches are
+            // strict, otherwise every namesake ("Drive" 2014) would ride along
+            // with the actor's actual film ("Drive" 2011).
+            if (!strict) return true
+        } else if (normalized !in aliases) {
+            return false
+        }
+        if (year != null) {
+            // Compare against every year the item advertises: series list the
+            // last episode in `released` and the full range in `releaseInfo`.
+            val itemYears = searchReleaseYears(item)
+            if (itemYears.isNotEmpty() && year !in itemYears) return false
+        }
         if (type != null && item.type != ContentType.UNKNOWN && item.type != type) return false
         return true
     }
@@ -60,13 +71,15 @@ data class SearchIntent(
     /** Similar titles for the explicit Inspiration mode; each is still resolved against add-ons. */
     val inspiration: List<SearchIntentTitle> = emptyList(),
     val expansionQueries: List<String> = emptyList(),
-    val fameByTitle: Map<String, Int> = emptyMap()
+    val fameByTitle: Map<String, Int> = emptyMap(),
+    /** True when [primary] is a person's filmography: match year/type strictly. */
+    val strictPrimaryMatching: Boolean = false
 ) {
     val isResolved: Boolean
         get() = primary.isNotEmpty() || related.isNotEmpty()
 
     fun groupOf(item: MetaPreview): Int = when {
-        primary.any { it.matches(item) } -> SEARCH_GROUP_PRIMARY
+        primary.any { it.matches(item, strict = strictPrimaryMatching) } -> SEARCH_GROUP_PRIMARY
         related.any { it.matches(item) } -> SEARCH_GROUP_RELATED
         inspiration.any { it.matches(item) } -> SEARCH_GROUP_RECOMMENDED
         searchMatchQuality(query, item.name) <= 3 -> SEARCH_GROUP_TEXT
@@ -76,7 +89,7 @@ data class SearchIntent(
     /** Position inside A/B (the resolver already sorted them); 0 for C/D. */
     fun intentOrderOf(item: MetaPreview): Int {
         primary.forEachIndexed { index, entry ->
-            if (entry.matches(item)) return index
+            if (entry.matches(item, strict = strictPrimaryMatching)) return index
         }
         related.forEachIndexed { index, entry ->
             if (entry.matches(item)) return index

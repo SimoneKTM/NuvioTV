@@ -130,13 +130,20 @@ class SearchViewModel @Inject constructor(
     private companion object {
         const val DISCOVER_INITIAL_LIMIT = 100
         const val DISCOVER_SHOW_MORE_BATCH = 50
-        const val SUGGESTION_DEBOUNCE_MS = 150L
+        /**
+         * Suggestions used to start catalog queries 100 ms before live search, so the same query
+         * was fetched twice in parallel (suggestions + search) and the addon could answer the
+         * real search seconds late. Keep this well above the live-search debounce: when live
+         * search starts it cancels the suggestion job before any network call leaves the app.
+         */
+        const val SUGGESTION_DEBOUNCE_MS = 900L
 
         /**
-         * Live search fires while typing, but each run fans out to every enabled addon catalog, so
-         * it waits longer than the suggestion debounce to avoid a request storm per keystroke.
+         * Live search fires while typing, but each run fans out to every enabled addon catalog.
+         * A TV remote sends a key roughly every 400-700 ms; 450 ms coalesces a typed word into
+         * one run without making the first results feel delayed.
          */
-        const val LIVE_SEARCH_DEBOUNCE_MS = 250L
+        const val LIVE_SEARCH_DEBOUNCE_MS = 450L
 
         const val MAX_SUGGESTIONS = 8
         const val MAX_RECENT_SEARCHES = 8
@@ -144,8 +151,16 @@ class SearchViewModel @Inject constructor(
         /**
          * OkHttp alone allows 30s connect / 60s read. One dead addon used to hold
          * isSearching (and the full-screen skeleton) until that budget expired.
+         * Live addons answer in 0.4-4s, so 8s already covers a loaded provider.
          */
-        const val SEARCH_PER_CATALOG_TIMEOUT_MS = 12_000L
+        const val SEARCH_PER_CATALOG_TIMEOUT_MS = 8_000L
+
+        /**
+         * A timed-out catalog gets a single retry, not two: three 12s attempts
+         * turned one slow addon into a 36s wait for the exact title. 429/5xx keep
+         * the full retry budget because there the failure is explicit and fast.
+         */
+        const val SEARCH_TIMEOUT_MAX_ATTEMPTS = 2
 
         /**
          * Addons such as the Anime one throttle bursts with HTTP 429: without a
@@ -163,7 +178,7 @@ class SearchViewModel @Inject constructor(
         const val MOOD_FILTER_DEBOUNCE_MS = 350L
         const val MOOD_RESULT_LIMIT = 60
         const val MAX_MOOD_ADDON_CANDIDATES = 6
-        const val MAX_NORMAL_RECOMMENDATION_QUERIES = 4
+        const val MAX_NORMAL_RECOMMENDATION_QUERIES = 2
     }
 
     init {
@@ -772,21 +787,18 @@ class SearchViewModel @Inject constructor(
             } catch (error: Exception) {
                 if (generation != moodGeneration) return@launch
                 android.util.Log.w("SearchVM", "mood search failed", error)
-                // Supabase's mood endpoint is unavailable in some installs. For
-                // a recognizable title, use TMDB only to get similar title names,
-                // then ask the installed add-ons for the actual cards. Con filtri
-                // attivi il fallback non può rispettarli: meglio mostrare l'errore
-                // che presentare titoli non filtrati.
-                val fallbackCandidates = if (_uiState.value.moodFilters.activeCount > 0) {
-                    emptyList()
-                } else {
-                    runCatching {
-                        searchIntentResolver.inspirationCandidates(query)
-                    }.getOrDefault(emptyList())
-                        .filter { it.type == ContentType.MOVIE || it.type == ContentType.SERIES }
-                        .distinctBy { searchNormalizeText(it.displayTitle) }
-                        .take(MAX_MOOD_ADDON_CANDIDATES)
-                }
+                // Supabase's mood endpoint is unavailable in some installs. The
+                // local reserve uses TMDB recommendations for titles and discover
+                // for the filters, so the cards shown still respect them.
+                val fallbackCandidates = runCatching {
+                    searchIntentResolver.localMoodCandidates(
+                        query,
+                        _uiState.value.moodFilters
+                    )
+                }.getOrDefault(emptyList())
+                    .filter { it.type == ContentType.MOVIE || it.type == ContentType.SERIES }
+                    .distinctBy { searchNormalizeText(it.displayTitle) }
+                    .take(MAX_MOOD_ADDON_CANDIDATES)
                 val fallbackTitles = fallbackCandidates.map { it.displayTitle }
                 val fallbackTypes = fallbackCandidates.associate {
                     searchNormalizeText(it.displayTitle) to it.type!!
@@ -797,7 +809,11 @@ class SearchViewModel @Inject constructor(
                         moodLoading = fallbackTitles.isNotEmpty(),
                         moodResults = emptyList(),
                         moodCandidateTitles = fallbackTitles,
-                        moodSemanticQuery = if (fallbackTitles.isNotEmpty()) "Titoli simili a $query" else "",
+                        moodSemanticQuery = when {
+                            fallbackTitles.isEmpty() -> ""
+                            query.isNotBlank() -> "Titoli simili a $query"
+                            else -> "Risultati per i filtri selezionati"
+                        },
                         moodHasSearched = true,
                         moodError = if (fallbackTitles.isEmpty()) moodErrorMessage(error) else null
                     )
@@ -1171,11 +1187,18 @@ class SearchViewModel @Inject constructor(
                 if (showingRealRows) state else state.copy(catalogRows = placeholderRows)
             }
 
-            val jobs = searchTargets.map { (addon, catalog) ->
-                launch {
+            val baseJobsByKey = searchTargets.associate { (addon, catalog) ->
+                val key = catalogKey(
+                    addonId = addon.id,
+                    addonBaseUrl = addon.baseUrl,
+                    type = catalog.apiType,
+                    catalogId = catalog.id
+                )
+                key to launch {
                     loadCatalog(addon, catalog, query, generation)
                 }
             }
+            val jobs = baseJobsByKey.values.toList()
             pendingCatalogResponses = jobs.size
             activeSearchJobs = jobs
 
@@ -1214,7 +1237,18 @@ class SearchViewModel @Inject constructor(
                     searchTargets.filter { (_, catalog) ->
                         mediaType == null || catalog.matchesSearchMediaType(mediaType)
                     }.forEach { (addon, catalog) ->
+                        val targetKey = catalogKey(
+                            addonId = addon.id,
+                            addonBaseUrl = addon.baseUrl,
+                            type = catalog.apiType,
+                            catalogId = catalog.id
+                        )
                         launch {
+                            // Let the exact query finish on this catalog first. Saga expansions
+                            // are extra padding; firing them while the base request is still
+                            // open made the addon answer "Ted" (the series) ~12 s late.
+                            baseJobsByKey[targetKey]?.join()
+                            if (!isCurrentSearch(generation, query)) return@launch
                             expansionSemaphore.withPermit {
                                 loadCatalog(
                                     addon = addon,
@@ -1360,7 +1394,12 @@ class SearchViewModel @Inject constructor(
             // the same burst that caused the provider's rate limit in the first place.
             val retryable = lastTimedOut ||
                 (lastError?.code != 429 && isRetryableSearchFailure(lastError?.code))
-            if (attempt < maxAttempts && retryable) {
+            val retryBudget = if (lastTimedOut) {
+                minOf(maxAttempts, SEARCH_TIMEOUT_MAX_ATTEMPTS)
+            } else {
+                maxAttempts
+            }
+            if (attempt < retryBudget && retryable) {
                 android.util.Log.d(
                     "SearchVM",
                     "catalog retry addon=${addon.displayName} catalog=${catalog.id} " +
