@@ -102,7 +102,13 @@ data class SearchIntent(
      * user asked for a specific title, not for genre neighbours. Free-form
      * queries keep the mood suggestions.
      */
-    val isDirectLookup: Boolean = false
+    val isDirectLookup: Boolean = false,
+    /**
+     * Corrected title when TMDB recovered a typo ("dextr" -> "Dexter"). The
+     * literal spelling is meaningless, so the grid keeps only the resolved saga
+     * plus titles that actually start with the corrected title.
+     */
+    val typoAnchorTitle: String? = null
 ) {
     val isResolved: Boolean
         get() = primary.isNotEmpty() || related.isNotEmpty()
@@ -122,6 +128,23 @@ data class SearchIntent(
         if (sameName.isEmpty()) return false
         if (sameName.any { it.year == null }) return false
         return sameName.none { it.year in itemYears }
+    }
+
+    /**
+     * True when the query was a recovered typo and the item is just a literal
+     * hit of the misspelling. "dextr" must show the Dexter saga, not DEXTRA_1,
+     * DEXTROSE or "Heritage Minutes: Dextraze": only the primary/related blocks
+     * and titles starting with the corrected word survive.
+     */
+    fun isOutsideTypoUniverse(item: MetaPreview): Boolean {
+        val anchorKey = typoAnchorTitle
+            ?.let(::searchNormalizeTitle)
+            ?.takeIf { it.isNotEmpty() }
+            ?: return false
+        // The resolved saga is always kept, whatever the user typed.
+        if (groupOf(item) <= SEARCH_GROUP_RELATED) return false
+        val titleKey = searchNormalizeTitle(item.name)
+        return titleKey != anchorKey && !titleKey.startsWith("$anchorKey ")
     }
 
     fun groupOf(item: MetaPreview): Int {

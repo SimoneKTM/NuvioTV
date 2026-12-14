@@ -40,7 +40,9 @@ private const val MAX_MOVIE_RELATED_CANDIDATES = 6
 private const val MIN_MOVIE_KEYWORD_SPIN_OFF_VOTES = 50
 private const val MAX_ANCHOR_CAST = 15
 private const val TMDB_GENRE_DOCUMENTARY = 99
-private const val MAX_EXPANSION_QUERIES = 2
+private const val MAX_EXPANSION_QUERIES = 4
+/** Exact lookups already get sequels from the base query: keep their fan-out small. */
+private const val MAX_EXACT_EXPANSION_QUERIES = 2
 private const val MAX_PERSON_TITLES = 6
 private const val MAX_PERSON_CAST_NAMES = 4
 private const val MAX_ALT_TITLE_LOOKUPS = 3
@@ -131,6 +133,8 @@ private val MOOD_PROVIDER_IDS = mapOf(
 )
 
 private val SPIN_OFF_KEYWORDS = setOf("spin off", "spin-off", "prequel")
+/** Franchise continuations may only carry the broader "sequel" tag (Dexter: New Blood). */
+private val SAGA_KEYWORDS = SPIN_OFF_KEYWORDS + "sequel"
 private val INSPIRATION_GENRES = linkedMapOf(
     "crime" to 80,
     "poliz" to 80,
@@ -686,7 +690,8 @@ class SearchIntentResolver @Inject constructor(
             multiCandidates = candidates,
             recommendations = recommendations,
             language = language,
-            excluded = excluded
+            excluded = excluded,
+            allowSameFranchiseSearch = typoAnchor != null
         )
         val expansionQueries = expansionQueries(query, anchor, related, language)
 
@@ -723,7 +728,8 @@ class SearchIntentResolver @Inject constructor(
             inspiration = inspiration,
             expansionQueries = expansionQueries,
             fameByTitle = fame,
-            isDirectLookup = true
+            isDirectLookup = true,
+            typoAnchorTitle = typoAnchor?.title
         )
     }
 
@@ -938,7 +944,8 @@ class SearchIntentResolver @Inject constructor(
         multiCandidates: List<IntentCandidate>,
         recommendations: List<IntentCandidate>,
         language: String,
-        excluded: Set<String>
+        excluded: Set<String>,
+        allowSameFranchiseSearch: Boolean
     ): List<SearchIntentTitle> {
         if (anchor.mediaType == "tv") {
             val details = safeCall {
@@ -954,7 +961,7 @@ class SearchIntentResolver @Inject constructor(
             // candidati per popolarità). I film collegati non compaiono nelle
             // raccomandazioni TV: li recuperiamo dai risultati della ricerca
             // multi, verificando che condividano il cast (es. El Camino).
-            val (recommended, movies, byCompany) = coroutineScope {
+            val (recommended, movies, byCompany, sameFranchise) = coroutineScope {
                 val recommendedJob = async {
                     relatedByRecommendedSpinOffs(
                         recommendations = recommendations,
@@ -983,13 +990,30 @@ class SearchIntentResolver @Inject constructor(
                         excluded = excluded
                     )
                 }
-                Triple(
+                // Un errore di battitura può nascondere una continuation che
+                // TMDB non mette nelle raccomandazioni e che non ha una casa di
+                // produzione (Dexter: New Blood). Solo in quel caso cerchiamo i
+                // titoli con lo stesso nome, accettando cast condiviso o keyword
+                // di saga, così "Dexter's Laboratory" resta fuori.
+                val franchiseJob = async {
+                    if (!allowSameFranchiseSearch) {
+                        return@async emptyList<SearchIntentTitle>()
+                    }
+                    relatedBySameFranchise(
+                        anchor = anchor,
+                        anchorCast = cast,
+                        language = language,
+                        excluded = excluded
+                    )
+                }
+                listOf(
                     recommendedJob.await(),
                     moviesJob.await(),
-                    companyJob.await()
+                    companyJob.await(),
+                    franchiseJob.await()
                 )
             }
-            val combined = (recommended + movies + byCompany)
+            val combined = (recommended + movies + byCompany + sameFranchise)
                 .distinctBy { it.displayNormalized }
             if (combined.isNotEmpty()) return combined.take(MAX_RELATED_TITLES)
             return relatedByKeywords(anchor, language, excluded)
@@ -1262,6 +1286,73 @@ class SearchIntentResolver @Inject constructor(
             .map { (result, _) -> result.toIntentTitle(mediaType) }
     }
 
+    /**
+     * Continuation with the same name that TMDB does not put in the anchor's
+     * recommendations and that has no production company on file (Dexter: New
+     * Blood). Match requires a spin-off/sequel keyword or a shared cast member,
+     * so "Dexter's Laboratory" is not dragged in.
+     */
+    private suspend fun relatedBySameFranchise(
+        anchor: IntentCandidate,
+        anchorCast: List<String>,
+        language: String,
+        excluded: Set<String>
+    ): List<SearchIntentTitle> {
+        if (anchor.mediaType != "tv") return emptyList()
+        val anchorKey = searchNormalizeTitle(anchor.title)
+        if (anchorKey.isEmpty()) return emptyList()
+        val results = safeCall {
+            tmdbApi.searchMulti(TMDB_API_KEY, anchor.title, language).body()?.results
+        }.orEmpty()
+        val candidates = results
+            .mapNotNull { it.toCandidate(anchor.title) }
+            .filter { it.mediaType == "tv" }
+            .filter { it.key !in excluded }
+            .filter {
+                val key = searchNormalizeTitle(it.title)
+                key == anchorKey || key.startsWith("$anchorKey ")
+            }
+            .filter { it.votes >= MIN_ANCHOR_VOTES }
+            .distinctBy { it.key }
+            .take(MAX_RECOMMENDED_SCAN)
+        if (candidates.isEmpty()) return emptyList()
+
+        val anchorCastNames = anchorCast
+            .asSequence()
+            .map { it.trim().lowercase(Locale.ROOT) }
+            .filter { it.isNotEmpty() }
+            .take(MAX_ANCHOR_CAST)
+            .toSet()
+
+        val accepted = coroutineScope {
+            candidates.map { candidate ->
+                async {
+                    val hasSagaKeyword = safeCall {
+                        tmdbApi.getTvKeywords(candidate.tmdbId, TMDB_API_KEY).body()?.results
+                    }.orEmpty().any { keyword ->
+                        keyword.name?.trim()?.lowercase(Locale.ROOT) in SAGA_KEYWORDS
+                    }
+                    val sharesCast = !hasSagaKeyword && anchorCastNames.isNotEmpty() && safeCall {
+                        tmdbApi.getTvCredits(candidate.tmdbId, TMDB_API_KEY, language)
+                            .body()?.cast
+                    }.orEmpty().any { member ->
+                        member.name?.trim()?.lowercase(Locale.ROOT)
+                            ?.let { it in anchorCastNames } == true
+                    }
+                    candidate.takeIf { hasSagaKeyword || sharesCast }
+                }
+            }.awaitAll().filterNotNull()
+        }
+
+        return accepted
+            .sortedWith(
+                compareByDescending<IntentCandidate> { it.year ?: 0 }
+                    .thenByDescending { it.votes }
+            )
+            .take(MAX_RELATED_TITLES)
+            .map { it.toIntentTitle(expansionQuery = it.title) }
+    }
+
     private suspend fun relatedByKeywords(
         anchor: IntentCandidate,
         language: String,
@@ -1311,13 +1402,15 @@ class SearchIntentResolver @Inject constructor(
         val anchorKey = searchNormalizeTitle(anchor.title)
         // A typo query needs the corrected title, otherwise the addons never see
         // what TMDB actually resolved.
-        if (anchorKey.isNotEmpty() && anchorKey != queryKey) {
+        val typoRecovered = anchorKey.isNotEmpty() && anchorKey != queryKey
+        if (typoRecovered) {
             queries.add(anchor.title)
         }
+        val limit = if (typoRecovered) MAX_EXPANSION_QUERIES else MAX_EXACT_EXPANSION_QUERIES
         related.forEach { entry ->
             entry.expansionQuery?.let { queries.add(it) }
         }
-        if (queries.size < MAX_EXPANSION_QUERIES) {
+        if (queries.size < limit) {
             val original = anchor.originalTitle
             if (!original.isNullOrBlank() &&
                 searchNormalizeTitle(original) != anchorKey
@@ -1333,7 +1426,7 @@ class SearchIntentResolver @Inject constructor(
             .filter { it.length >= MIN_INTENT_QUERY_LENGTH }
             .filter { !it.equals(query, ignoreCase = true) }
             .distinctBy { searchNormalizeText(it) }
-            .take(MAX_EXPANSION_QUERIES)
+            .take(limit)
             .toList()
     }
 

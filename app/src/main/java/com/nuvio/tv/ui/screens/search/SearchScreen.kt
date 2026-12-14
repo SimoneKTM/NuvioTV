@@ -570,6 +570,10 @@ fun SearchScreen(
                 // resolved titles but matches none of their years: it is a
                 // namesake, not part of the saga the user asked for.
                 .filterNot { resolvedIntent?.isUnrelatedNamesake(it) == true }
+                // "dextr" recovered as Dexter: literal hits of the misspelling
+                // (DEXTRA_1, DEXTROSE, "Heritage Minutes: Dextraze") are noise.
+                // Keep the resolved saga and titles starting with "Dexter".
+                .filterNot { resolvedIntent?.isOutsideTypoUniverse(it) == true }
             val ordered = orderSearchResults(
                 sortMode,
                 rankSearchResults(trimmedQuery, rankedItems),

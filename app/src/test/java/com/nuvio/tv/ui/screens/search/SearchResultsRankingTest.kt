@@ -421,6 +421,61 @@ class SearchResultsRankingTest {
         assertEquals(listOf("ted-2012", "ted-2-2015", "ted-2024"), ordered)
     }
 
+    @Test
+    fun `typo lookup keeps the corrected saga and drops misspelling noise`() {
+        val intent = intent(
+            query = "dextr",
+            primary = listOf(intentTitle("Dexter", votes = 6_124, year = 2006)),
+            related = listOf(
+                intentTitle("Dexter: Original Sin", votes = 569, year = 2024),
+                intentTitle("Dexter: Resurrection", votes = 821, year = 2025),
+                intentTitle("Dexter: New Blood", votes = 1_785, year = 2021)
+            ),
+            typoAnchorTitle = "Dexter"
+        )
+        val items = listOf(
+            preview(id = "dexter", name = "Dexter", year = 2006, votes = 6_124),
+            preview(id = "original-sin", name = "Dexter: Original Sin", year = 2024),
+            preview(id = "resurrection", name = "Dexter: Resurrection", year = 2025),
+            preview(id = "new-blood", name = "Dexter: New Blood", year = 2021),
+            preview(id = "dextra", name = "DEXTRA_1", year = 2025),
+            preview(id = "dextrose", name = "DEXTROSE", year = 2025),
+            preview(id = "heritage", name = "Heritage Minutes: Dextraze in the Congo", year = 2005),
+            preview(id = "agency", name = "The Agency", year = 2017),
+            preview(id = "brooklyn", name = "Brooklyn Nine-Nine", year = 2013),
+            preview(id = "lab", name = "Dexter's Laboratory", year = 1995)
+        )
+        val visible = items.filterNot(intent::isOutsideTypoUniverse)
+        assertEquals(
+            listOf("dexter", "original-sin", "resurrection", "new-blood", "lab"),
+            visible.map { it.id }
+        )
+
+        // New Blood scores quality 5 against the literal typo, but it belongs to
+        // the resolved related block, so it must beat the DEXTRA_1 prefix hit.
+        val ordered = orderSearchResults(
+            SearchSortMode.POPULARITY,
+            rankSearchResults("dextr", visible),
+            "dextr",
+            intent
+        ).map { it.id }
+        assertEquals(
+            listOf("dexter", "original-sin", "resurrection", "new-blood", "lab"),
+            ordered
+        )
+    }
+
+    @Test
+    fun `typo filter is inert when the query was not corrected`() {
+        val intent = intent(
+            query = "ted",
+            primary = listOf(intentTitle("Ted", votes = 13_739, year = 2012, type = ContentType.MOVIE))
+        )
+        assertFalse(
+            intent.isOutsideTypoUniverse(preview(id = "lasso", name = "Ted Lasso", year = 2020))
+        )
+    }
+
     private fun intentCandidate(
         id: Int,
         mediaType: String,
@@ -442,13 +497,15 @@ class SearchResultsRankingTest {
         query: String,
         primary: List<SearchIntentTitle> = emptyList(),
         related: List<SearchIntentTitle> = emptyList(),
-        fameByTitle: Map<String, Int> = emptyMap()
+        fameByTitle: Map<String, Int> = emptyMap(),
+        typoAnchorTitle: String? = null
     ): SearchIntent = SearchIntent(
         query = query,
         primary = primary,
         related = related,
         expansionQueries = emptyList(),
-        fameByTitle = fameByTitle
+        fameByTitle = fameByTitle,
+        typoAnchorTitle = typoAnchorTitle
     )
 
     private fun intentTitle(
