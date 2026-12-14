@@ -52,6 +52,10 @@ private const val LOCAL_MOOD_TIMEOUT_MS = 9_000L
 
 private val DIRECTOR_JOBS = setOf("director", "creator", "writer", "screenplay", "story")
 private val PERSON_EXCLUDED_GENRES = setOf(10763, 10764, 10767)
+private val SEQUEL_SUFFIX_REGEX = Regex(
+    """(?:part|chapter|capitolo)?\s*(?:\d{1,3}|i{1,3}|iv|v|vi{0,3}|ix|x{1,3})""",
+    RegexOption.IGNORE_CASE
+)
 
 /** TMDB movie genre ids by the Italian labels used by the filter dialog. */
 private val MOOD_MOVIE_GENRES = mapOf(
@@ -657,15 +661,18 @@ class SearchIntentResolver @Inject constructor(
         }
         recommendations.forEach { primaryPool.putIfAbsent(it.key, it) }
 
-        val primaryCandidates = primaryPool.values
-            .filter { it.quality <= 1 || it.key == anchor.key }
-            .filter { it.votes >= primaryThreshold || it.key == anchor.key }
-            .sortedWith(
-                compareBy<IntentCandidate> { if (it.key == anchor.key) 0 else 1 }
-                    .thenBy { it.quality }
-                    .thenByDescending { it.votes }
-            )
-            .take(MAX_PRIMARY_TITLES)
+        val primaryCandidates = orderPrimarySaga(
+            candidates = primaryPool.values
+                .filter { it.quality <= 1 || it.key == anchor.key }
+                .filter { it.votes >= primaryThreshold || it.key == anchor.key }
+                .sortedWith(
+                    compareBy<IntentCandidate> { if (it.key == anchor.key) 0 else 1 }
+                        .thenBy { it.quality }
+                        .thenByDescending { it.votes }
+                )
+                .take(MAX_PRIMARY_TITLES),
+            anchor = anchor
+        )
         val primary = enrichPrimaryTitles(primaryCandidates)
 
         val excluded = (primaryCandidates + anchor).mapTo(mutableSetOf()) { it.key }
@@ -715,7 +722,8 @@ class SearchIntentResolver @Inject constructor(
             related = related,
             inspiration = inspiration,
             expansionQueries = expansionQueries,
-            fameByTitle = fame
+            fameByTitle = fame,
+            isDirectLookup = true
         )
     }
 
@@ -846,7 +854,8 @@ class SearchIntentResolver @Inject constructor(
                 .filter { !it.equals(query, ignoreCase = true) }
                 .distinctBy { searchNormalizeText(it) },
             fameByTitle = fame,
-            strictPrimaryMatching = true
+            strictPrimaryMatching = true,
+            isDirectLookup = true
         )
     }
 
@@ -1351,7 +1360,42 @@ private data class PersonCandidate(
     val quality: Int
 )
 
-private data class IntentCandidate(
+/**
+ * True for a title itself and its direct numbered sequels, using normalized
+ * titles ("ted" → "ted", "ted 2", "ted part 2"). A different suffix means a
+ * different franchise branch ("ted lasso", "ted bundy").
+ */
+internal fun searchIsSameTitleBranch(normalizedTitle: String, normalizedAnchor: String): Boolean {
+    if (normalizedTitle == normalizedAnchor) return true
+    if (!normalizedTitle.startsWith("$normalizedAnchor ")) return false
+    return SEQUEL_SUFFIX_REGEX.matches(normalizedTitle.removePrefix("$normalizedAnchor ").trim())
+}
+
+/**
+ * Keeps the anchor and its direct numbered sequels in release order ahead of
+ * the rest of the primary block. For "ted": 2012, Ted 2 (2015), ted (2024);
+ * "Ted Lasso"/"Ted Bundy" stay behind because they are different branches.
+ */
+internal fun orderPrimarySaga(
+    candidates: List<IntentCandidate>,
+    anchor: IntentCandidate
+): List<IntentCandidate> {
+    if (candidates.size <= 1) return candidates
+    val anchorName = searchNormalizeTitle(anchor.title)
+    if (anchorName.isEmpty()) return candidates
+    val (saga, others) = candidates.partition { candidate ->
+        searchIsSameTitleBranch(searchNormalizeTitle(candidate.title), anchorName)
+    }
+    if (saga.size <= 1) return candidates
+    val orderedSaga = saga.sortedWith(
+        compareBy<IntentCandidate> { if (it.key == anchor.key) 0 else 1 }
+            .thenBy { it.year ?: Int.MAX_VALUE }
+            .thenByDescending { it.votes }
+    )
+    return orderedSaga + others
+}
+
+internal data class IntentCandidate(
     val tmdbId: Int,
     val mediaType: String,
     val title: String,

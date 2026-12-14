@@ -22,6 +22,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.zIndex
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -81,6 +82,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -561,11 +563,18 @@ fun SearchScreen(
                     }
                 }
             }
+            val resolvedIntent = uiState.searchIntent
+            val rankedItems = entryByKey.values
+                .map { it.item }
+                // "Ted" 2004 (unknown short) has the same bare name as the
+                // resolved titles but matches none of their years: it is a
+                // namesake, not part of the saga the user asked for.
+                .filterNot { resolvedIntent?.isUnrelatedNamesake(it) == true }
             val ordered = orderSearchResults(
                 sortMode,
-                rankSearchResults(trimmedQuery, entryByKey.values.map { it.item }),
+                rankSearchResults(trimmedQuery, rankedItems),
                 trimmedQuery,
-                uiState.searchIntent
+                resolvedIntent
             ).mapNotNull { item -> entryByKey["${item.apiType}:${item.id}"] }
             ordered
         }
@@ -626,8 +635,10 @@ fun SearchScreen(
         trimmedSubmittedQuery
     ) {
         when {
-            !uiState.moodHasSearched -> mergedResults
-            uiState.moodFilters.activeCount > 0 -> visibleMoodEntries
+            // Explicit mood filters are a deliberate semantic search.
+            uiState.moodHasSearched && uiState.moodFilters.activeCount > 0 -> visibleMoodEntries
+            // A resolved title/person is a direct lookup: no genre neighbours.
+            !uiState.moodHasSearched || uiState.searchIntent?.isDirectLookup == true -> mergedResults
             else -> {
                 val queryKey = searchNormalizeTitle(trimmedSubmittedQuery)
                 val resolvedIntent = uiState.searchIntent?.takeIf { it.isResolved }
@@ -1635,7 +1646,16 @@ private fun SingleSearchResultsGrid(
         // that card is off screen (restored scroll position, shorter result set)
         // the requester is never attached and the move fails silently, so aim it
         // at a card that is on screen right now.
-        val visibleIndices = gridState.layoutInfo.visibleItemsInfo.map { it.index }
+        //
+        // Read layoutInfo through derivedStateOf: every LazyGrid measure publishes
+        // a new measure result, and reading it directly in composition made this
+        // lambda recompose on every measure. Recomposing rewrote the item
+        // provider, which requested another measure: an endless ~60fps
+        // recompose/measure/draw loop even while the grid was standing still.
+        // The derived state only invalidates when the visible indices change.
+        val visibleIndices by remember(gridState) {
+            derivedStateOf { gridState.layoutInfo.visibleItemsInfo.map { it.index } }
+        }
         val entryTargetIndex = (if (lastFocusedItemIndex >= 0 && lastFocusedItemIndex in visibleIndices) {
             lastFocusedItemIndex
         } else {

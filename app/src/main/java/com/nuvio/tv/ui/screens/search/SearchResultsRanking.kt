@@ -13,6 +13,7 @@ private val SEASON_SUFFIX_REGEX = Regex(
 )
 private val YEAR_SUFFIX_REGEX = Regex("""\s*[(\[【]?\s*(?:19|20)\d{2}\s*[)\]】]?\s*$""")
 private val NON_ALNUM_REGEX = Regex("""[^0-9a-zà-öø-ÿ]+""")
+private val WHITESPACE_REGEX = Regex("""\s+""")
 
 /** 0 = exact title match, lower is closer to the typed query. */
 internal fun searchMatchQuality(query: String, title: String): Int {
@@ -185,10 +186,29 @@ internal fun searchNormalizeText(value: String): String =
     NON_ALNUM_REGEX
         .replace(value.lowercase(Locale.ROOT), " ")
         .trim()
-        .replace(Regex("""\s+"""), " ")
+        .replace(WHITESPACE_REGEX, " ")
 
 /** Popularity of one franchise branch: best rating in the branch + its root title. */
 internal data class SearchFranchiseRank(val bestRating: Float, val franchise: String)
+
+/**
+ * One result with every ranking key already computed once. The previous
+ * comparator recalculated normalization, regexes and intent matches for both
+ * items on every comparison: a 130-item grid spent 3-4 seconds paging the TV
+ * CPU and kept the old order on screen. Keys are immutable and cheap to sort.
+ */
+private data class RankCandidate(
+    val item: MetaPreview,
+    val matchQuality: Int,
+    val seasonMatch: Int,
+    val familyRank: Int,
+    val franchiseRating: Float,
+    val franchise: String,
+    val releaseYear: Int,
+    val seasonNumber: Int,
+    val rating: Float,
+    val lowerName: String
+)
 
 /**
  * Relevance first (closer title match), then more popular franchises, and
@@ -202,30 +222,41 @@ internal data class SearchFranchiseRank(val bestRating: Float, val franchise: St
  * When [requiredSeason] is set (query ended with "season N"), items matching
  * that season win among equally relevant title matches.
  */
-internal fun searchResultsComparator(
+private fun rankCandidates(
     query: String,
-    familyRankByTitle: Map<String, Int> = emptyMap(),
-    requiredSeason: Int? = null,
-    franchiseRankByTitle: Map<String, SearchFranchiseRank> = emptyMap()
-): Comparator<MetaPreview> {
-    return Comparator { left, right ->
-        compareValuesBy(
-            left,
-            right,
-            { searchMatchQuality(query, it.name) },
-            { if (requiredSeason == null || searchSeasonNumber(it) == requiredSeason) 0 else 1 },
-            { familyRankByTitle[searchNormalizeTitle(it.name)] ?: 0 },
-            { -(franchiseRankByTitle[searchNormalizeTitle(it.name)]?.bestRating ?: -1f) },
-            { franchiseRankByTitle[searchNormalizeTitle(it.name)]?.franchise ?: searchNormalizeTitle(it.name) },
-            { searchReleaseYear(it) ?: Int.MAX_VALUE },
-            { searchSeasonNumber(it) ?: Int.MAX_VALUE },
-            { it.imdbRating ?: -1f },
-            { it.name.lowercase(Locale.ROOT) }
-        ).let { base ->
-            if (base != 0) base else left.id.compareTo(right.id)
-        }
-    }
+    familyRankByTitle: Map<String, Int>,
+    requiredSeason: Int?,
+    franchiseRankByTitle: Map<String, SearchFranchiseRank>,
+    items: List<MetaPreview>
+): List<RankCandidate> = items.map { item ->
+    val normalized = searchNormalizeTitle(item.name)
+    val franchise = franchiseRankByTitle[normalized]
+    val seasonNumber = searchSeasonNumber(item)
+    RankCandidate(
+        item = item,
+        matchQuality = searchMatchQuality(query, item.name),
+        seasonMatch = if (requiredSeason == null || seasonNumber == requiredSeason) 0 else 1,
+        familyRank = familyRankByTitle[normalized] ?: 0,
+        franchiseRating = franchise?.bestRating ?: -1f,
+        franchise = franchise?.franchise ?: normalized,
+        releaseYear = searchReleaseYear(item) ?: Int.MAX_VALUE,
+        seasonNumber = seasonNumber ?: Int.MAX_VALUE,
+        rating = item.imdbRating ?: -1f,
+        lowerName = item.name.lowercase(Locale.ROOT)
+    )
 }
+
+private val RANK_CANDIDATE_COMPARATOR: Comparator<RankCandidate> =
+    compareBy<RankCandidate> { it.matchQuality }
+        .thenBy { it.seasonMatch }
+        .thenBy { it.familyRank }
+        .thenByDescending { it.franchiseRating }
+        .thenBy { it.franchise }
+        .thenBy { it.releaseYear }
+        .thenBy { it.seasonNumber }
+        .thenByDescending { it.rating }
+        .thenBy { it.lowerName }
+        .thenBy { it.item.id }
 
 /**
  * Sorts a merged search grid: best title matches first, popular franchises
@@ -327,9 +358,13 @@ internal fun rankSearchResults(query: String, items: List<MetaPreview>): List<Me
         }
         .toMap()
 
-    return items.sortedWith(
-        searchResultsComparator(baseQuery, familyRankByTitle, requiredSeason, franchiseRankByTitle)
-    )
+    return rankCandidates(
+        query = baseQuery,
+        familyRankByTitle = familyRankByTitle,
+        requiredSeason = requiredSeason,
+        franchiseRankByTitle = franchiseRankByTitle,
+        items = items
+    ).sortedWith(RANK_CANDIDATE_COMPARATOR).map { it.item }
 }
 
 /** Sort orderings offered for the merged search results grid. */
@@ -371,33 +406,71 @@ internal fun searchReleaseStamp(item: MetaPreview): Long? {
  *  3. Without an intent (TMDB unavailable) the previous textual ranking still
  *     applies: match quality, then votes, then rating.
  */
-internal fun searchPopularityComparator(
-    query: String = "",
-    intent: SearchIntent? = null
-): Comparator<MetaPreview> =
+private data class PopularityCandidate(
+    val item: MetaPreview,
+    val group: Int,
+    val order: Int,
+    val matchQuality: Int,
+    val fame: Int,
+    val votes: Int,
+    val rating: Float
+)
+
+private val INTENT_POPULARITY_COMPARATOR: Comparator<PopularityCandidate> =
+    compareBy<PopularityCandidate> { it.group }
+        .thenBy { it.order }
+        .thenBy { it.matchQuality }
+        .thenByDescending { it.fame }
+        .thenByDescending { it.rating }
+
+private val TEXT_POPULARITY_COMPARATOR: Comparator<PopularityCandidate> =
+    compareBy<PopularityCandidate> { it.matchQuality }
+        .thenByDescending { it.votes }
+        .thenByDescending { it.rating }
+
+private fun popularityCandidates(
+    query: String,
+    intent: SearchIntent?,
+    items: List<MetaPreview>
+): Pair<List<PopularityCandidate>, Comparator<PopularityCandidate>> {
     if (intent != null && intent.isResolved) {
-        compareBy<MetaPreview> { intent.groupOf(it) }
-            .thenBy { intent.intentOrderOf(it) }
-            .thenBy {
-                if (intent.groupOf(it) >= SEARCH_GROUP_TEXT) {
-                    searchMatchQuality(query, it.name)
+        val candidates = items.map { item ->
+            val rank = intent.rankOf(item)
+            PopularityCandidate(
+                item = item,
+                group = rank.group,
+                order = rank.order,
+                matchQuality = if (rank.group >= SEARCH_GROUP_TEXT) {
+                    searchMatchQuality(query, item.name)
                 } else {
                     0
-                }
-            }
-            .thenByDescending { intent.fameOf(it) }
-            .thenByDescending { it.imdbRating ?: Float.NEGATIVE_INFINITY }
-    } else {
-        compareBy<MetaPreview> { searchMatchQuality(query, it.name) }
-            .thenByDescending { it.voteCount ?: -1 }
-            .thenByDescending { it.imdbRating ?: Float.NEGATIVE_INFINITY }
+                },
+                fame = rank.fame,
+                votes = item.voteCount ?: -1,
+                rating = item.imdbRating ?: Float.NEGATIVE_INFINITY
+            )
+        }
+        return candidates to INTENT_POPULARITY_COMPARATOR
     }
+    val candidates = items.map { item ->
+        PopularityCandidate(
+            item = item,
+            group = 0,
+            order = 0,
+            matchQuality = searchMatchQuality(query, item.name),
+            fame = 0,
+            votes = item.voteCount ?: -1,
+            rating = item.imdbRating ?: Float.NEGATIVE_INFINITY
+        )
+    }
+    return candidates to TEXT_POPULARITY_COMPARATOR
+}
 
 /**
  * Re-orders already-ranked results for the selected mode. POPULARITY follows
- * the intent order of [searchPopularityComparator]; RELEASE and RATING are
- * rigid descending sorts that ignore relevance (as requested), and every sort
- * is stable so ties keep the relevance order computed by [rankSearchResults].
+ * the intent bands; RELEASE and RATING are rigid descending sorts that ignore
+ * relevance (as requested), and every sort is stable so ties keep the relevance
+ * order computed by [rankSearchResults].
  */
 internal fun orderSearchResults(
     mode: SearchSortMode,
@@ -406,8 +479,10 @@ internal fun orderSearchResults(
     intent: SearchIntent? = null
 ): List<MetaPreview> =
     when (mode) {
-        SearchSortMode.POPULARITY ->
-            items.sortedWith(searchPopularityComparator(query, intent))
+        SearchSortMode.POPULARITY -> {
+            val (candidates, comparator) = popularityCandidates(query, intent, items)
+            candidates.sortedWith(comparator).map { it.item }
+        }
         SearchSortMode.RELEASE ->
             items.sortedWith(
                 compareByDescending<MetaPreview> {

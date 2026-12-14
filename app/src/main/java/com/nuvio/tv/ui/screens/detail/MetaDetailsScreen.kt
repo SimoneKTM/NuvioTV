@@ -1201,9 +1201,10 @@ private fun MetaDetailsContent(
         }
     }
 
-    // Creator/director/writer and cast share one row: keep everyone even when
-    // TMDB has no profile photo (the card falls back to initials) and remove
-    // duplicates by person, so a creator is not repeated as normal cast.
+    // Creator/director/writer and cast share one row: leading credits stay even
+    // when TMDB has no profile photo (their role matters more than the portrait),
+    // while normal cast cards without any image are hidden below instead of
+    // rendering a blank/initials circle.
     val castMembersToShow = remember(meta.castMembers, meta.cast) {
         val members = if (meta.castMembers.isNotEmpty()) {
             meta.castMembers
@@ -1244,6 +1245,9 @@ private fun MetaDetailsContent(
                 val key = member.tmdbId?.toString() ?: member.name.trim().lowercase()
                 key in leadingPersonKeys
             }
+            // No photo after the TVDB fill: hide the person rather than showing
+            // an empty portrait that only turns into an image seconds later.
+            .filter { member -> !member.photo.isNullOrBlank() }
             .distinctBy { member ->
                 member.tmdbId?.toString() ?: member.name.trim().lowercase()
             }

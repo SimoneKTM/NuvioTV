@@ -11,6 +11,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.net.URI
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -117,18 +118,50 @@ class TvdbMetadataService @Inject constructor(
                     emptyList()
                 }
 
-                if (settings.useCredits && extended.characters.isNotEmpty() && enriched.castMembers.isEmpty()) {
-                    val people = extended.characters.mapNotNull { character ->
+                if (settings.useCredits && extended.characters.isNotEmpty()) {
+                    val tvdbCredits = extended.characters.mapNotNull { character ->
                         val actorName = character.personName?.trim()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
-                        MetaCastMember(
+                        TvdbCredit(
                             name = actorName,
                             character = character.name.trim().takeIf { it.isNotBlank() },
-                            photo = character.image?.takeIf { it.isNotBlank() },
-                            tmdbId = null
+                            photo = character.image?.takeIf { it.isNotBlank() }
                         )
                     }
-                    if (people.isNotEmpty()) {
-                        enriched = enriched.copy(castMembers = people, cast = people.map { it.name })
+                    if (enriched.castMembers.isEmpty()) {
+                        if (tvdbCredits.isNotEmpty()) {
+                            val people = tvdbCredits.map { credit ->
+                                MetaCastMember(
+                                    name = credit.name,
+                                    character = credit.character,
+                                    photo = credit.photo,
+                                    tmdbId = null
+                                )
+                            }
+                            enriched = enriched.copy(castMembers = people, cast = people.map { it.name })
+                        }
+                    } else if (tvdbCredits.isNotEmpty()) {
+                        // TMDB/addon credits win, but a blank profile photo is filled
+                        // from the matching TVDB character instead of leaving a hole.
+                        val byName = tvdbCredits
+                            .groupBy { normalizePersonName(it.name) }
+                            .mapValues { (_, credits) ->
+                                credits.firstOrNull { !it.photo.isNullOrBlank() } ?: credits.first()
+                            }
+                        var changed = false
+                        val mergedCast = enriched.castMembers.map { member ->
+                            val match = byName[normalizePersonName(member.name)] ?: return@map member
+                            val photo = member.photo?.takeIf { it.isNotBlank() } ?: match.photo
+                            val character = member.character?.takeIf { it.isNotBlank() } ?: match.character
+                            if (photo == member.photo && character == member.character) {
+                                member
+                            } else {
+                                changed = true
+                                member.copy(photo = photo, character = character)
+                            }
+                        }
+                        if (changed) {
+                            enriched = enriched.copy(castMembers = mergedCast)
+                        }
                     }
                 }
 
@@ -352,6 +385,17 @@ class TvdbMetadataService @Inject constructor(
         val runtimeMinutes: Int? = null
     )
 
+    private data class TvdbCredit(
+        val name: String,
+        val character: String?,
+        val photo: String?
+    )
+
+    /** Case/space-insensitive key so "Seth  MacFarlane" still matches TMDB. */
+    private fun normalizePersonName(value: String): String =
+        PERSON_NAME_WHITESPACE_REGEX
+            .replace(value.trim().lowercase(Locale.ROOT), " ")
+
     private suspend fun tryRemoteIdSearch(apiKey: String, itemId: String): String? {
         val remoteId = when {
             itemId.matches(Regex("^tt\\d+$")) -> "imdb:$itemId"
@@ -407,5 +451,6 @@ class TvdbMetadataService @Inject constructor(
 
     private companion object {
         val YOUTUBE_VIDEO_ID_REGEX = Regex("^[A-Za-z0-9_-]{11}$")
+        val PERSON_NAME_WHITESPACE_REGEX = Regex("""\s+""")
     }
 }

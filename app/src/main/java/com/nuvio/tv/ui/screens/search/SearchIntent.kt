@@ -29,8 +29,24 @@ data class SearchIntentTitle(
     val fame: Int = 0,
     val expansionQuery: String? = null
 ) {
-    fun matches(item: MetaPreview, strict: Boolean = false): Boolean {
-        val normalized = searchNormalizeTitle(item.name)
+    fun matches(item: MetaPreview, strict: Boolean = false): Boolean =
+        matchesNormalized(
+            normalized = searchNormalizeTitle(item.name),
+            item = item,
+            strict = strict
+        )
+
+    /**
+     * [matches] with the item title already normalized and its years already
+     * parsed. Ranking calls this dozens of times per result; without the cached
+     * inputs it re-ran the same regexes on every comparison.
+     */
+    internal fun matchesNormalized(
+        normalized: String,
+        item: MetaPreview,
+        strict: Boolean,
+        itemYears: Set<Int> = searchReleaseYears(item)
+    ): Boolean {
         if (normalized.isEmpty()) return false
         if (normalized == displayNormalized) {
             // Title searches keep the historical loose display-name match: the
@@ -44,13 +60,19 @@ data class SearchIntentTitle(
         if (year != null) {
             // Compare against every year the item advertises: series list the
             // last episode in `released` and the full range in `releaseInfo`.
-            val itemYears = searchReleaseYears(item)
             if (itemYears.isNotEmpty() && year !in itemYears) return false
         }
         if (type != null && item.type != ContentType.UNKNOWN && item.type != type) return false
         return true
     }
 }
+
+/** Group, position and fame for one item, computed once per sort. */
+internal data class SearchIntentRank(
+    val group: Int,
+    val order: Int,
+    val fame: Int
+)
 
 /**
  * Search intent for one query, resolved from TMDB before ranking:
@@ -73,29 +95,68 @@ data class SearchIntent(
     val expansionQueries: List<String> = emptyList(),
     val fameByTitle: Map<String, Int> = emptyMap(),
     /** True when [primary] is a person's filmography: match year/type strictly. */
-    val strictPrimaryMatching: Boolean = false
+    val strictPrimaryMatching: Boolean = false,
+    /**
+     * True when the query itself names a title (or a person) resolved by TMDB.
+     * In that case the semantic/inspiration block must stay out of the grid: the
+     * user asked for a specific title, not for genre neighbours. Free-form
+     * queries keep the mood suggestions.
+     */
+    val isDirectLookup: Boolean = false
 ) {
     val isResolved: Boolean
         get() = primary.isNotEmpty() || related.isNotEmpty()
 
-    fun groupOf(item: MetaPreview): Int = when {
-        primary.any { it.matches(item, strict = strictPrimaryMatching) } -> SEARCH_GROUP_PRIMARY
-        related.any { it.matches(item) } -> SEARCH_GROUP_RELATED
-        inspiration.any { it.matches(item) } -> SEARCH_GROUP_RECOMMENDED
-        searchMatchQuality(query, item.name) <= 3 -> SEARCH_GROUP_TEXT
-        else -> SEARCH_GROUP_WEAK
+    /**
+     * True when the item carries the same normalized name as a resolved primary
+     * title, every such title has a known year, and the item's years match none
+     * of them. This is the "Ted" 2004 unknown short case: the loose display-name
+     * match alone must not drag an unrelated namesake into the saga.
+     */
+    fun isUnrelatedNamesake(item: MetaPreview): Boolean {
+        val normalized = searchNormalizeTitle(item.name)
+        if (normalized.isEmpty()) return false
+        val itemYears = searchReleaseYears(item)
+        if (itemYears.isEmpty()) return false
+        val sameName = primary.filter { it.displayNormalized == normalized }
+        if (sameName.isEmpty()) return false
+        if (sameName.any { it.year == null }) return false
+        return sameName.none { it.year in itemYears }
+    }
+
+    fun groupOf(item: MetaPreview): Int {
+        val normalized = searchNormalizeTitle(item.name)
+        val years = searchReleaseYears(item)
+        return when {
+            primary.any { it.matchesNormalized(normalized, item, strictPrimaryMatching, years) } ->
+                SEARCH_GROUP_PRIMARY
+            related.any { it.matchesNormalized(normalized, item, strict = false, itemYears = years) } ->
+                SEARCH_GROUP_RELATED
+            inspiration.any { it.matchesNormalized(normalized, item, strict = false, itemYears = years) } ->
+                SEARCH_GROUP_RECOMMENDED
+            searchMatchQuality(query, item.name) <= 3 -> SEARCH_GROUP_TEXT
+            else -> SEARCH_GROUP_WEAK
+        }
     }
 
     /** Position inside A/B (the resolver already sorted them); 0 for C/D. */
     fun intentOrderOf(item: MetaPreview): Int {
+        val normalized = searchNormalizeTitle(item.name)
+        val years = searchReleaseYears(item)
+        // Same normalized name can belong to different works ("Ted" 2012 and the
+        // "ted" 2024 series). Try a strict year/type match first so the resolved
+        // order is respected instead of keeping whichever addon row arrived first.
         primary.forEachIndexed { index, entry ->
-            if (entry.matches(item, strict = strictPrimaryMatching)) return index
+            if (entry.matchesNormalized(normalized, item, strict = true, itemYears = years)) return index
+        }
+        primary.forEachIndexed { index, entry ->
+            if (entry.matchesNormalized(normalized, item, strictPrimaryMatching, years)) return index
         }
         related.forEachIndexed { index, entry ->
-            if (entry.matches(item)) return index
+            if (entry.matchesNormalized(normalized, item, strict = false, itemYears = years)) return index
         }
         inspiration.forEachIndexed { index, entry ->
-            if (entry.matches(item)) return index
+            if (entry.matchesNormalized(normalized, item, strict = false, itemYears = years)) return index
         }
         return 0
     }
@@ -105,8 +166,46 @@ data class SearchIntent(
      * resolved, otherwise the addon's vote count, otherwise the rating as a weak
      * proxy (the addon rarely ships vote counts).
      */
-    fun fameOf(item: MetaPreview): Int {
+    fun fameOf(item: MetaPreview): Int = fameOfNormalized(searchNormalizeTitle(item.name), item)
+
+    /**
+     * Group, position and fame in one pass. The popularity sort used to call
+     * [groupOf], [intentOrderOf] and [fameOf] inside every comparison, each one
+     * normalizing the title and re-parsing its years again: a 130-item grid took
+     * seconds before showing the correct order.
+     */
+    internal fun rankOf(item: MetaPreview): SearchIntentRank {
         val normalized = searchNormalizeTitle(item.name)
+        val years = searchReleaseYears(item)
+        val group = when {
+            primary.any { it.matchesNormalized(normalized, item, strictPrimaryMatching, years) } ->
+                SEARCH_GROUP_PRIMARY
+            related.any { it.matchesNormalized(normalized, item, strict = false, itemYears = years) } ->
+                SEARCH_GROUP_RELATED
+            inspiration.any { it.matchesNormalized(normalized, item, strict = false, itemYears = years) } ->
+                SEARCH_GROUP_RECOMMENDED
+            searchMatchQuality(query, item.name) <= 3 -> SEARCH_GROUP_TEXT
+            else -> SEARCH_GROUP_WEAK
+        }
+        val order = when {
+            primary.any { it.matchesNormalized(normalized, item, strict = true, itemYears = years) } ->
+                primary.indexOfFirst { it.matchesNormalized(normalized, item, strict = true, itemYears = years) }
+            primary.any { it.matchesNormalized(normalized, item, strictPrimaryMatching, years) } ->
+                primary.indexOfFirst { it.matchesNormalized(normalized, item, strictPrimaryMatching, years) }
+            related.any { it.matchesNormalized(normalized, item, strict = false, itemYears = years) } ->
+                related.indexOfFirst { it.matchesNormalized(normalized, item, strict = false, itemYears = years) }
+            inspiration.any { it.matchesNormalized(normalized, item, strict = false, itemYears = years) } ->
+                inspiration.indexOfFirst { it.matchesNormalized(normalized, item, strict = false, itemYears = years) }
+            else -> 0
+        }
+        return SearchIntentRank(
+            group = group,
+            order = order,
+            fame = fameOfNormalized(normalized, item)
+        )
+    }
+
+    private fun fameOfNormalized(normalized: String, item: MetaPreview): Int {
         fameByTitle[normalized]?.let { return it }
         item.voteCount?.let { return it }
         return ((item.imdbRating ?: 0f) * 100f).toInt()

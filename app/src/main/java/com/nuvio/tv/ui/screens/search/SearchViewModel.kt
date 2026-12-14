@@ -176,6 +176,12 @@ class SearchViewModel @Inject constructor(
 
         /** Slider/filtri Ispirazione: una sola richiesta dopo una raffica di tocchi. */
         const val MOOD_FILTER_DEBOUNCE_MS = 350L
+        /**
+         * Attesa breve prima della richiesta semantica: il titolo viene risolto
+         * in parallelo e una ricerca di titolo non deve mai chiamare il servizio
+         * mood né mostrare il suo footer di caricamento.
+         */
+        const val MOOD_DIRECT_LOOKUP_GRACE_MS = 350L
         const val MOOD_RESULT_LIMIT = 60
         const val MAX_MOOD_ADDON_CANDIDATES = 6
         const val MAX_NORMAL_RECOMMENDATION_QUERIES = 2
@@ -718,12 +724,43 @@ class SearchViewModel @Inject constructor(
         performMoodSearch()
     }
 
+    /**
+     * A query TMDB resolved to a concrete title/person is not a mood prompt.
+     * Keep the semantic fallback (and its genre neighbours) out of that grid.
+     * Explicit mood filters still win: selecting them is a deliberate request.
+     */
+    private fun isCurrentDirectLookup(query: String): Boolean {
+        val state = _uiState.value
+        if (state.moodFilters.activeCount > 0) return false
+        val intent = state.searchIntent ?: return false
+        return intent.isDirectLookup && intent.query.equals(query, ignoreCase = true)
+    }
+
+    private fun clearSemanticResults() {
+        _uiState.update {
+            it.copy(
+                moodLoading = false,
+                moodHasSearched = false,
+                moodCandidateTitles = emptyList(),
+                moodResults = emptyList(),
+                moodChips = it.moodChips.filter { chip -> chip.source == "ui" },
+                moodSemanticQuery = "",
+                moodPartnerActive = false,
+                moodError = null
+            )
+        }
+    }
+
     private fun performMoodSearch() {
         moodFiltersJob?.cancel()
         moodSearchJob?.cancel()
         val generation = ++moodGeneration
         val state = _uiState.value
         val query = state.query.trim()
+        if (isCurrentDirectLookup(query)) {
+            clearSemanticResults()
+            return
+        }
         if (query != lastMoodSubmittedQuery) {
             if (lastMoodSubmittedQuery != null) {
                 moodRemovedFilters = MoodRemovedFilters()
@@ -740,17 +777,30 @@ class SearchViewModel @Inject constructor(
         )
         _uiState.update {
             it.copy(
-                moodLoading = true,
                 moodError = null,
-                isSearching = false,
                 submittedQuery = query
             )
         }
 
         moodSearchJob = viewModelScope.launch {
+            // The title intent resolves in parallel with the base search. Give it
+            // a moment before contacting the mood service: for a concrete title
+            // this call is pure noise and its loading footer made the search look
+            // slow for seconds.
+            delay(MOOD_DIRECT_LOOKUP_GRACE_MS)
+            if (generation != moodGeneration) return@launch
+            if (isCurrentDirectLookup(query)) {
+                clearSemanticResults()
+                return@launch
+            }
+            _uiState.update { it.copy(moodLoading = true) }
             try {
                 val response = moodSearchApi.search(request)
                 if (generation != moodGeneration) return@launch
+                if (isCurrentDirectLookup(query)) {
+                    clearSemanticResults()
+                    return@launch
+                }
                 val candidateTitles = response.results.map { it.title }
                     .normalizedMoodCandidateTitles(query)
                 val candidateTypes = response.results.associate { result ->
@@ -786,6 +836,10 @@ class SearchViewModel @Inject constructor(
                 throw error
             } catch (error: Exception) {
                 if (generation != moodGeneration) return@launch
+                if (isCurrentDirectLookup(query)) {
+                    clearSemanticResults()
+                    return@launch
+                }
                 android.util.Log.w("SearchVM", "mood search failed", error)
                 // Supabase's mood endpoint is unavailable in some installs. The
                 // local reserve uses TMDB recommendations for titles and discover
@@ -840,6 +894,9 @@ class SearchViewModel @Inject constructor(
         titles: List<String>,
         candidateTypes: Map<String, ContentType> = emptyMap()
     ) {
+        // The intent can resolve while the mood response is in flight: do not
+        // load semantic cards into a grid that is showing a concrete title.
+        if (isCurrentDirectLookup(query)) return
         val searchGenerationForQuery = searchGeneration
         // Mood and standard search start together. The mood service can fail
         // before performSearch has finished loading the enabled addon list, so
@@ -1209,16 +1266,34 @@ class SearchViewModel @Inject constructor(
                 val intent = searchIntentResolver.resolve(query) ?: return@launch
                 if (!isCurrentSearch(generation, query)) return@launch
                 _uiState.update { it.copy(searchIntent = intent) }
+                val baseKey = searchNormalizeTitle(query)
+                fun coveredByBase(rawTitle: String): Boolean {
+                    val titleKey = searchNormalizeTitle(rawTitle)
+                    return baseKey.isNotEmpty() &&
+                        (titleKey == baseKey || titleKey.startsWith("$baseKey "))
+                }
                 val expansions = buildList {
                     intent.expansionQueries.forEach { add(it to null) }
-                    intent.inspiration.take(MAX_NORMAL_RECOMMENDATION_QUERIES)
-                        .forEach { title ->
-                            title.expansionQuery?.let { add(it to title.type) }
-                        }
+                    // A title lookup already has its saga; genre neighbours are
+                    // only useful for free-form mood prompts.
+                    if (!intent.isDirectLookup) {
+                        intent.inspiration.take(MAX_NORMAL_RECOMMENDATION_QUERIES)
+                            .forEach { title ->
+                                title.expansionQuery?.let { add(it to title.type) }
+                            }
+                    }
                 }.mapNotNull { (rawTitle, type) ->
                     val title = rawTitle.trim()
-                    if (title.length < MIN_SEARCH_QUERY_LENGTH || title.equals(query, true)) null
-                    else title to type
+                    when {
+                        title.length < MIN_SEARCH_QUERY_LENGTH -> null
+                        title.equals(query, true) -> null
+                        // "Ted 2" / "Dexter: New Blood" already come back from
+                        // the base "[query]" search. Refetching them only adds
+                        // duplicate rows after a couple of seconds and moves the
+                        // grid while the user is reading it.
+                        coveredByBase(title) -> null
+                        else -> title to type
+                    }
                 }.distinctBy { searchNormalizeText(it.first) }
                 if (expansions.isEmpty()) return@launch
                 android.util.Log.d(
@@ -1307,6 +1382,12 @@ class SearchViewModel @Inject constructor(
     ) {
         val supportsSkip = catalog.supportsExtra("skip")
         val skipStep = catalog.skipStep()
+        val rowKey = catalogKey(
+            addonId = addon.id,
+            addonBaseUrl = addon.baseUrl,
+            type = catalog.apiType,
+            catalogId = catalog.id
+        )
         val maxAttempts = if (reportErrors) {
             SEARCH_MAX_ATTEMPTS
         } else {
@@ -1354,11 +1435,16 @@ class SearchViewModel @Inject constructor(
                             )
                             // Expansion queries add franchise hits to the same row
                             // instead of replacing what the base query returned.
+                            // Placeholder items must go: merging kept their shimmer
+                            // cards in the row forever, so the grid never stopped
+                            // animating even when the real results were on screen.
                             val existing = catalogsMap[key]
                             catalogsMap[key] = if (existing == null) {
                                 result.data
                             } else {
-                                existing.mergeCatalogPage(result.data)
+                                existing
+                                    .copy(items = existing.items.filterNot { it.isSearchPlaceholder() })
+                                    .mergeCatalogPage(result.data)
                             }
                             if (reportErrors) {
                                 pendingCatalogResponses = (pendingCatalogResponses - 1).coerceAtLeast(0)
@@ -1428,6 +1514,7 @@ class SearchViewModel @Inject constructor(
                 "catalog timeout addon=${addon.displayName} catalog=${catalog.id} " +
                     "after=${SEARCH_PER_CATALOG_TIMEOUT_MS}ms attempts=$attempt"
             )
+            dropSearchPlaceholderRow(rowKey)
             scheduleCatalogRowsUpdate()
             return
         }
@@ -1451,7 +1538,19 @@ class SearchViewModel @Inject constructor(
             }
             _uiState.update { it.copy(error = labeled) }
         }
+        dropSearchPlaceholderRow(rowKey)
         scheduleCatalogRowsUpdate()
+    }
+
+    /** The skeleton cards use this id prefix; they must never outlive the real page. */
+    private fun MetaPreview.isSearchPlaceholder(): Boolean = id.startsWith("__placeholder_")
+
+    private fun dropSearchPlaceholderRow(key: String) {
+        val row = catalogsMap[key] ?: return
+        catalogsMap[key] = row.copy(
+            items = row.items.filterNot { it.isSearchPlaceholder() },
+            isLoading = false
+        )
     }
 
     private fun isRetryableSearchFailure(code: Int?): Boolean =

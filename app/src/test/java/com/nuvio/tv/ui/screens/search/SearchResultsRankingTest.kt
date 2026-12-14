@@ -4,6 +4,7 @@ import com.nuvio.tv.domain.model.ContentType
 import com.nuvio.tv.domain.model.MetaPreview
 import com.nuvio.tv.domain.model.PosterShape
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -365,6 +366,78 @@ class SearchResultsRankingTest {
         )
     }
 
+    @Test
+    fun `numbered sequels join the title branch but spin-offs do not`() {
+        assertTrue(searchIsSameTitleBranch("ted", "ted"))
+        assertTrue(searchIsSameTitleBranch("ted 2", "ted"))
+        assertTrue(searchIsSameTitleBranch("ted part 2", "ted"))
+        assertTrue(searchIsSameTitleBranch("mission impossible ii", "mission impossible"))
+        assertFalse(searchIsSameTitleBranch("ted lasso", "ted"))
+        assertFalse(searchIsSameTitleBranch("ted bundy", "ted"))
+    }
+
+    @Test
+    fun `ted saga is chronological inside the primary block`() {
+        val anchor = intentCandidate(72105, "movie", "Ted", 2012, 13_739, 0)
+        val sequel = intentCandidate(214_756, "movie", "Ted 2", 2015, 8_337, 1)
+        val series = intentCandidate(201_834, "tv", "ted", 2024, 800, 0)
+        val lasso = intentCandidate(97_546, "tv", "Ted Lasso", 2020, 2_934, 1)
+        val ordered = orderPrimarySaga(listOf(anchor, series, sequel, lasso), anchor)
+        // 2012 → Ted 2 (2015) → ted (2024); Lasso is a different branch and stays behind.
+        assertEquals(
+            listOf("movie:72105", "movie:214756", "tv:201834", "tv:97546"),
+            ordered.map { it.key }
+        )
+    }
+
+    @Test
+    fun `unknown 2004 namesake is excluded and does not disturb the Ted order`() {
+        val intent = intent(
+            query = "ted",
+            primary = listOf(
+                intentTitle("Ted", votes = 13_739, year = 2012, type = ContentType.MOVIE),
+                intentTitle("Ted 2", votes = 8_337, year = 2015, type = ContentType.MOVIE),
+                intentTitle("ted", votes = 800, year = 2024, type = ContentType.SERIES)
+            )
+        )
+        val short2004 = preview(id = "ted-2004", name = "Ted", year = 2004)
+        assertTrue(intent.isUnrelatedNamesake(short2004))
+        assertFalse(intent.isUnrelatedNamesake(preview(id = "ted-2012", name = "Ted", year = 2012)))
+        assertFalse(intent.isUnrelatedNamesake(preview(id = "ted-2024", name = "ted", year = 2024)))
+
+        val items = listOf(
+            short2004,
+            preview(id = "ted-2024", name = "ted", year = 2024),
+            preview(id = "ted-2012", name = "Ted", year = 2012, type = ContentType.MOVIE),
+            preview(id = "ted-2-2015", name = "Ted 2", year = 2015, type = ContentType.MOVIE)
+        )
+        val visible = items.filterNot(intent::isUnrelatedNamesake)
+        val ordered = orderSearchResults(
+            SearchSortMode.POPULARITY,
+            rankSearchResults("ted", visible),
+            "ted",
+            intent
+        ).map { it.id }
+        assertEquals(listOf("ted-2012", "ted-2-2015", "ted-2024"), ordered)
+    }
+
+    private fun intentCandidate(
+        id: Int,
+        mediaType: String,
+        title: String,
+        year: Int?,
+        votes: Int,
+        quality: Int
+    ): IntentCandidate = IntentCandidate(
+        tmdbId = id,
+        mediaType = mediaType,
+        title = title,
+        originalTitle = null,
+        year = year,
+        votes = votes,
+        quality = quality
+    )
+
     private fun intent(
         query: String,
         primary: List<SearchIntentTitle> = emptyList(),
@@ -400,10 +473,11 @@ class SearchResultsRankingTest {
         year: Int? = null,
         released: String? = null,
         releaseInfo: String? = null,
-        votes: Int? = null
+        votes: Int? = null,
+        type: ContentType = ContentType.SERIES
     ): MetaPreview = MetaPreview(
         id = id,
-        type = ContentType.SERIES,
+        type = type,
         name = name,
         poster = "https://img.test/$id.jpg",
         posterShape = PosterShape.POSTER,

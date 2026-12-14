@@ -327,7 +327,20 @@ private fun CastMemberItem(
                 contentAlignment = Alignment.Center
             ) {
                 val currentBgColor = if (isFocused) NuvioTheme.colors.FocusBackground else NuvioTheme.colors.SurfaceVariant
-                val bgPainter = remember(currentBgColor) { androidx.compose.ui.graphics.painter.ColorPainter(currentBgColor) }
+
+                // Always paint the initials fallback underneath: while Coil
+                // decodes the profile the circle is never blank, and a failed
+                // image keeps a readable avatar.
+                androidx.compose.foundation.layout.Box(
+                    modifier = Modifier.fillMaxSize().background(currentBgColor),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = member.name.firstOrNull()?.uppercase() ?: "?",
+                        style = initialsStyle,
+                        color = NuvioTheme.colors.TextPrimary
+                    )
+                }
 
                 if (photoModel != null && !imageLoadFailed) {
                     val painter = rememberAsyncImagePainter(
@@ -341,17 +354,6 @@ private fun CastMemberItem(
                         modifier = Modifier.fillMaxSize(),
                         contentScale = ContentScale.Crop
                     )
-                } else {
-                    androidx.compose.foundation.layout.Box(
-                        modifier = Modifier.fillMaxSize().background(currentBgColor),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = member.name.firstOrNull()?.uppercase() ?: "?",
-                            style = initialsStyle,
-                            color = NuvioTheme.colors.TextPrimary
-                        )
-                    }
                 }
             }
         }
