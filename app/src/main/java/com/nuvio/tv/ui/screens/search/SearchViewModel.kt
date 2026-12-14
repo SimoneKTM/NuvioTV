@@ -41,6 +41,7 @@ import com.nuvio.tv.domain.repository.CatalogRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -56,6 +57,9 @@ import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 
 @HiltViewModel
@@ -173,6 +177,19 @@ class SearchViewModel @Inject constructor(
         const val SEARCH_EXPANSION_MAX_ATTEMPTS = 2
         const val SEARCH_RETRY_FIRST_DELAY_MS = 900L
         const val SEARCH_RETRY_SECOND_DELAY_MS = 2_200L
+
+        /**
+         * Easy Catalogs occasionally takes longer than the 8 s per-catalog
+         * budget. When it times out the textual search leaves a hole that only
+         * the anime addon fills, even though TMDB already resolved the saga.
+         * After the base pass, fetch those missing titles from the catalogs
+         * that failed. The cap and the shared semaphore keep this a recovery
+         * path, not a second fan-out that triggers 429.
+         */
+        const val SEARCH_FALLBACK_MAX_TITLES = 4
+        const val SEARCH_FALLBACK_INTENT_WAIT_MS = 3_000L
+        const val SEARCH_FALLBACK_TITLE_TIMEOUT_MS = 5_000L
+        const val SEARCH_FALLBACK_TOTAL_TIMEOUT_MS = 12_000L
 
         /** Slider/filtri Ispirazione: una sola richiesta dopo una raffica di tocchi. */
         const val MOOD_FILTER_DEBOUNCE_MS = 350L
@@ -1244,6 +1261,13 @@ class SearchViewModel @Inject constructor(
                 if (showingRealRows) state else state.copy(catalogRows = placeholderRows)
             }
 
+            val baseSuccessKeys = ConcurrentHashMap.newKeySet<String>()
+            // Expansions and the post-base fallback share the same budget: two
+            // extra queries at a time keeps a failed base pass from becoming a
+            // 20-call burst that the provider answers with 429.
+            val extraQuerySemaphore = Semaphore(permits = 2)
+            val intentDeferred = CompletableDeferred<SearchIntent?>()
+            val expansionKeysDeferred = CompletableDeferred<Set<String>>()
             val baseJobsByKey = searchTargets.associate { (addon, catalog) ->
                 val key = catalogKey(
                     addonId = addon.id,
@@ -1252,7 +1276,9 @@ class SearchViewModel @Inject constructor(
                     catalogId = catalog.id
                 )
                 key to launch {
-                    loadCatalog(addon, catalog, query, generation)
+                    if (loadCatalog(addon, catalog, query, generation)) {
+                        baseSuccessKeys.add(key)
+                    }
                 }
             }
             val jobs = baseJobsByKey.values.toList()
@@ -1263,8 +1289,16 @@ class SearchViewModel @Inject constructor(
             // the grid shows the base hits immediately, then re-ranks them and
             // merges the franchise queries as soon as TMDB answers.
             launch {
-                val intent = searchIntentResolver.resolve(query) ?: return@launch
-                if (!isCurrentSearch(generation, query)) return@launch
+                val intent = searchIntentResolver.resolve(query)
+                intentDeferred.complete(intent)
+                if (intent == null) {
+                    expansionKeysDeferred.complete(emptySet())
+                    return@launch
+                }
+                if (!isCurrentSearch(generation, query)) {
+                    expansionKeysDeferred.complete(emptySet())
+                    return@launch
+                }
                 _uiState.update { it.copy(searchIntent = intent) }
                 val baseKey = searchNormalizeTitle(query)
                 fun coveredByBase(rawTitle: String): Boolean {
@@ -1295,6 +1329,11 @@ class SearchViewModel @Inject constructor(
                         else -> title to type
                     }
                 }.distinctBy { searchNormalizeText(it.first) }
+                // The fallback must not refetch what the expansion pass is
+                // already scheduled to request.
+                expansionKeysDeferred.complete(
+                    expansions.mapTo(HashSet()) { searchNormalizeTitle(it.first) }
+                )
                 if (expansions.isEmpty()) return@launch
                 android.util.Log.d(
                     "SearchVM",
@@ -1307,7 +1346,6 @@ class SearchViewModel @Inject constructor(
                 // creates a burst of 20-30 calls and providers respond with 429.
                 // A title from TMDB also has a media type, so avoid asking movie
                 // catalogs for series (and vice versa).
-                val expansionSemaphore = Semaphore(permits = 2)
                 expansions.forEach { (expansion, mediaType) ->
                     searchTargets.filter { (_, catalog) ->
                         mediaType == null || catalog.matchesSearchMediaType(mediaType)
@@ -1324,7 +1362,7 @@ class SearchViewModel @Inject constructor(
                             // open made the addon answer "Ted" (the series) ~12 s late.
                             baseJobsByKey[targetKey]?.join()
                             if (!isCurrentSearch(generation, query)) return@launch
-                            expansionSemaphore.withPermit {
+                            extraQuerySemaphore.withPermit {
                                 loadCatalog(
                                     addon = addon,
                                     catalog = catalog,
@@ -1348,28 +1386,138 @@ class SearchViewModel @Inject constructor(
                     activeSearchQuery == query &&
                     uiState.value.submittedQuery.trim() == query
                 ) {
-                    // Only mark the run complete when at least one catalog answered. If every
-                    // request failed, leave the key unset so a later Done does not no-op.
-                    if (catalogsMap.isNotEmpty()) {
-                        lastCompletedRequestKey = requestKey
-                    }
+                    // Stop the skeleton as soon as the base pass is done. The
+                    // recovery pass below may still add rows, but the catalogs
+                    // that answered are already visible.
                     _uiState.update { it.copy(isSearching = false) }
                     android.util.Log.d(
                         "SearchVM",
-                        "search finished query='$query' catalogsOk=${catalogsMap.size} " +
-                            "error=${uiState.value.error} rows=${uiState.value.catalogRows.size}"
+                        "search base finished query='$query' catalogsOk=${catalogsMap.size} " +
+                            "failed=${searchTargets.size - baseSuccessKeys.size} " +
+                            "rows=${uiState.value.catalogRows.size}"
                     )
-                    // Remembered once it has actually returned something, so backing out still
-                    // saves what you typed while typos that match nothing never get recorded.
-                    if (catalogsMap.values.any { row -> row.items.isNotEmpty() }) {
-                        viewModelScope.launch {
-                            searchHistoryDataStore.saveRecentSearch(query, MAX_RECENT_SEARCHES)
+                    val fallbackComplete = fillMissingResolvedTitles(
+                        query = query,
+                        generation = generation,
+                        searchTargets = searchTargets,
+                        baseSuccessKeys = baseSuccessKeys,
+                        intentDeferred = intentDeferred,
+                        expansionKeysDeferred = expansionKeysDeferred,
+                        semaphore = extraQuerySemaphore
+                    )
+                    if (isCurrentSearch(generation, query)) {
+                        // Only mark the run complete when the base answered or the
+                        // fallback filled the hole. If every request failed, leave
+                        // the key unset so a later Done/Retry does not no-op.
+                        if (
+                            catalogsMap.isNotEmpty() &&
+                            (baseSuccessKeys.size >= searchTargets.size || fallbackComplete)
+                        ) {
+                            lastCompletedRequestKey = requestKey
+                        }
+                        android.util.Log.d(
+                            "SearchVM",
+                            "search finished query='$query' catalogsOk=${catalogsMap.size} " +
+                                "fallbackComplete=$fallbackComplete " +
+                                "error=${uiState.value.error} rows=${uiState.value.catalogRows.size}"
+                        )
+                        // Remembered once it has actually returned something, so backing out still
+                        // saves what you typed while typos that match nothing never get recorded.
+                        if (catalogsMap.values.any { row -> row.items.isNotEmpty() }) {
+                            viewModelScope.launch {
+                                searchHistoryDataStore.saveRecentSearch(query, MAX_RECENT_SEARCHES)
+                            }
                         }
                     }
                 }
             }
         }
         searchRunJob = job
+    }
+
+    /**
+     * Base catalogs can time out while TMDB has already resolved the exact
+     * titles. Without this pass the grid keeps only the addons that answered
+     * (often just Anime), so a search for "ted" shows unrelated cartoons. Ask
+     * only the catalogs that failed for the saga titles still missing, capped
+     * and throttled. Returns true when there is nothing left to fetch.
+     */
+    private suspend fun fillMissingResolvedTitles(
+        query: String,
+        generation: Long,
+        searchTargets: List<Pair<Addon, CatalogDescriptor>>,
+        baseSuccessKeys: Set<String>,
+        intentDeferred: CompletableDeferred<SearchIntent?>,
+        expansionKeysDeferred: CompletableDeferred<Set<String>>,
+        semaphore: Semaphore
+    ): Boolean {
+        if (!isCurrentSearch(generation, query)) return false
+        if (baseSuccessKeys.size >= searchTargets.size) return true
+
+        val failedTargets = searchTargets.filter { (addon, catalog) ->
+            val key = catalogKey(
+                addonId = addon.id,
+                addonBaseUrl = addon.baseUrl,
+                type = catalog.apiType,
+                catalogId = catalog.id
+            )
+            key !in baseSuccessKeys
+        }
+        if (failedTargets.isEmpty()) return true
+
+        val intent = withTimeoutOrNull(SEARCH_FALLBACK_INTENT_WAIT_MS) {
+            intentDeferred.await()
+        } ?: return false
+        val expansionKeys = withTimeoutOrNull(SEARCH_FALLBACK_INTENT_WAIT_MS) {
+            expansionKeysDeferred.await()
+        }.orEmpty()
+
+        val missingTitles = intent.fallbackTitles(
+            expansionKeys = expansionKeys,
+            maxTitles = SEARCH_FALLBACK_MAX_TITLES,
+            isPresent = { title ->
+                catalogsMap.values.any { row ->
+                    row.items.any { item -> title.matches(item) }
+                }
+            }
+        )
+        if (missingTitles.isEmpty()) return true
+        if (!isCurrentSearch(generation, query)) return false
+
+        android.util.Log.d(
+            "SearchVM",
+            "catalog fallback query='$query' failed=${failedTargets.size} " +
+                "titles=${missingTitles.map { it.displayTitle }}"
+        )
+
+        val allSucceeded = AtomicBoolean(true)
+        val finished = withTimeoutOrNull(SEARCH_FALLBACK_TOTAL_TIMEOUT_MS) {
+            coroutineScope {
+                missingTitles.forEach { title ->
+                    failedTargets.filter { (_, catalog) ->
+                        title.type == null || catalog.matchesSearchMediaType(title.type)
+                    }.forEach { (addon, catalog) ->
+                        launch {
+                            semaphore.withPermit {
+                                if (!isCurrentSearch(generation, query)) return@withPermit
+                                val ok = withTimeoutOrNull(SEARCH_FALLBACK_TITLE_TIMEOUT_MS) {
+                                    loadCatalog(
+                                        addon = addon,
+                                        catalog = catalog,
+                                        query = query,
+                                        generation = generation,
+                                        searchQuery = title.displayTitle,
+                                        reportErrors = false
+                                    )
+                                } ?: false
+                                if (!ok) allSucceeded.set(false)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return finished != null && allSucceeded.get()
     }
 
     private suspend fun loadCatalog(
@@ -1379,7 +1527,7 @@ class SearchViewModel @Inject constructor(
         generation: Long,
         searchQuery: String = query,
         reportErrors: Boolean = true
-    ) {
+    ): Boolean {
         val supportsSkip = catalog.supportsExtra("skip")
         val skipStep = catalog.skipStep()
         val rowKey = catalogKey(
@@ -1471,8 +1619,8 @@ class SearchViewModel @Inject constructor(
                 }
             }
 
-            if (succeeded) return
-            if (!isCurrentSearch(generation, query)) return
+            if (succeeded) return true
+            if (!isCurrentSearch(generation, query)) return false
 
             lastError = emittedError
             lastTimedOut = finished == null && emittedError == null
@@ -1492,7 +1640,7 @@ class SearchViewModel @Inject constructor(
                         "attempt=$attempt code=${lastError?.code} timeout=$lastTimedOut"
                 )
                 kotlinx.coroutines.delay(searchRetryDelayMs(attempt, lastError?.code))
-                if (!isCurrentSearch(generation, query)) return
+                if (!isCurrentSearch(generation, query)) return false
                 continue
             }
             break
@@ -1504,7 +1652,7 @@ class SearchViewModel @Inject constructor(
                 "catalog expansion failed addon=${addon.displayName} catalog=${catalog.id} " +
                     "attempts=$attempt code=${lastError?.code} timeout=$lastTimedOut"
             )
-            return
+            return false
         }
 
         pendingCatalogResponses = (pendingCatalogResponses - 1).coerceAtLeast(0)
@@ -1516,7 +1664,7 @@ class SearchViewModel @Inject constructor(
             )
             dropSearchPlaceholderRow(rowKey)
             scheduleCatalogRowsUpdate()
-            return
+            return false
         }
 
         val detail = lastError?.message?.ifBlank {
@@ -1540,6 +1688,7 @@ class SearchViewModel @Inject constructor(
         }
         dropSearchPlaceholderRow(rowKey)
         scheduleCatalogRowsUpdate()
+        return false
     }
 
     /** The skeleton cards use this id prefix; they must never outlive the real page. */

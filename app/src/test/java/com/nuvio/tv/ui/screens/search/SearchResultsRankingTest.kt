@@ -476,6 +476,55 @@ class SearchResultsRankingTest {
         )
     }
 
+    @Test
+    fun `fallback fetches the Ted saga when base catalogs failed`() {
+        val intent = intent(
+            query = "ted",
+            primary = listOf(
+                intentTitle("Ted", year = 2012, type = ContentType.MOVIE),
+                intentTitle("Ted 2", year = 2015, type = ContentType.MOVIE),
+                intentTitle("ted", year = 2024, type = ContentType.SERIES),
+                intentTitle("Ted Bundy - Fascino criminale", year = 2019, type = ContentType.MOVIE),
+                intentTitle("Ted Lasso", year = 2020, type = ContentType.SERIES)
+            ),
+            isDirectLookup = true
+        )
+
+        val titles = intent.fallbackTitles(
+            expansionKeys = emptySet(),
+            maxTitles = 4,
+            isPresent = { false }
+        )
+
+        // The first four entries cover the whole saga: Ted 2012, Ted 2 2015
+        // and ted 2024. Ted Lasso is popularity padding, not the saga.
+        assertEquals(
+            listOf("Ted", "Ted 2", "ted", "Ted Bundy - Fascino criminale"),
+            titles.map { it.displayTitle }
+        )
+    }
+
+    @Test
+    fun `fallback skips titles already delivered or already scheduled`() {
+        val intent = intent(
+            query = "dextr",
+            primary = listOf(intentTitle("Dexter", year = 2006)),
+            related = listOf(
+                intentTitle("Dexter: New Blood", year = 2021),
+                intentTitle("Dexter: Resurrection", year = 2025)
+            ),
+            isDirectLookup = true
+        )
+
+        val titles = intent.fallbackTitles(
+            expansionKeys = setOf("dexter new blood", "dexter resurrection"),
+            maxTitles = 4,
+            isPresent = { it.displayNormalized == "dexter" }
+        )
+
+        assertTrue(titles.isEmpty())
+    }
+
     private fun intentCandidate(
         id: Int,
         mediaType: String,
@@ -498,14 +547,16 @@ class SearchResultsRankingTest {
         primary: List<SearchIntentTitle> = emptyList(),
         related: List<SearchIntentTitle> = emptyList(),
         fameByTitle: Map<String, Int> = emptyMap(),
-        typoAnchorTitle: String? = null
+        typoAnchorTitle: String? = null,
+        isDirectLookup: Boolean = false
     ): SearchIntent = SearchIntent(
         query = query,
         primary = primary,
         related = related,
         expansionQueries = emptyList(),
         fameByTitle = fameByTitle,
-        typoAnchorTitle = typoAnchorTitle
+        typoAnchorTitle = typoAnchorTitle,
+        isDirectLookup = isDirectLookup
     )
 
     private fun intentTitle(

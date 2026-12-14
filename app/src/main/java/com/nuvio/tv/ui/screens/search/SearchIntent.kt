@@ -147,6 +147,25 @@ data class SearchIntent(
         return titleKey != anchorKey && !titleKey.startsWith("$anchorKey ")
     }
 
+    /**
+     * Titles the post-search fallback must fetch when the base catalogs did not
+     * answer. Expansion queries are already scheduled by the resolver, so only
+     * the saga titles they do not cover are returned; [isPresent] keeps titles
+     * that a successful catalog already delivered.
+     */
+    internal fun fallbackTitles(
+        expansionKeys: Set<String>,
+        maxTitles: Int,
+        isPresent: (SearchIntentTitle) -> Boolean
+    ): List<SearchIntentTitle> {
+        if (!isDirectLookup || !isResolved || maxTitles <= 0) return emptyList()
+        return (primary + related)
+            .distinctBy { "${it.displayNormalized}|${it.year}|${it.type}" }
+            .filterNot { it.displayNormalized in expansionKeys }
+            .filterNot(isPresent)
+            .take(maxTitles)
+    }
+
     fun groupOf(item: MetaPreview): Int {
         val normalized = searchNormalizeTitle(item.name)
         val years = searchReleaseYears(item)
