@@ -43,6 +43,8 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -52,6 +54,8 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
@@ -109,6 +113,7 @@ class SearchViewModel @Inject constructor(
     private var activeSearchQuery: String? = null
     private var searchGeneration = 0L
     private var discoverJob: Job? = null
+    private var discoverPreviewsJob: Job? = null
     private var catalogRowsUpdateJob: Job? = null
     private var suggestionJob: Job? = null
     private var liveSearchJob: Job? = null
@@ -134,6 +139,8 @@ class SearchViewModel @Inject constructor(
     private companion object {
         const val DISCOVER_INITIAL_LIMIT = 100
         const val DISCOVER_SHOW_MORE_BATCH = 50
+        const val DISCOVER_PREVIEW_LIMIT = 24
+        const val DISCOVER_PREVIEW_TIMEOUT_MS = 12_000L
         /**
          * Suggestions used to start catalog queries 100 ms before live search, so the same query
          * was fetched twice in parallel (suggestions + search) and the addon could answer the
@@ -211,17 +218,39 @@ class SearchViewModel @Inject constructor(
                 .collect { ids -> _watchedMovieIds.value = ids }
         }
         viewModelScope.launch {
+            watchProgressRepository.watchedItems
+                .map { items ->
+                    items.sortedByDescending { it.watchedAt }
+                        .distinctBy { it.contentId }
+                        .take(8)
+                        .map { item ->
+                            DiscoverRecentWatch(
+                                contentId = item.contentId,
+                                title = item.title,
+                                poster = item.poster,
+                                contentType = item.contentType
+                            )
+                        }
+                }
+                .collectLatest { recents ->
+                    _uiState.update { it.copy(discoverRecentWatched = recents) }
+                }
+        }
+        viewModelScope.launch {
             layoutPreferenceDataStore.discoverLocation.distinctUntilChanged().collectLatest { location ->
                 _uiState.update { it.copy(discoverLocation = location) }
                 if (location == DiscoverLocation.OFF) {
                     discoverJob?.cancel()
                     discoverJob = null
+                    discoverPreviewsJob?.cancel()
+                    discoverPreviewsJob = null
                     _uiState.update {
                         it.copy(
                             discoverInitialized = false,
                             discoverLoading = false,
                             discoverResults = emptyList(),
-                            pendingDiscoverResults = emptyList()
+                            pendingDiscoverResults = emptyList(),
+                            discoverPreviewRails = emptyList()
                         )
                     }
                 }
@@ -297,6 +326,8 @@ class SearchViewModel @Inject constructor(
                     val wasDiscoverInitialized = _uiState.value.discoverInitialized
                     discoverJob?.cancel()
                     discoverJob = null
+                    discoverPreviewsJob?.cancel()
+                    discoverPreviewsJob = null
                     _uiState.update {
                         it.copy(
                             discoverInitialized = false,
@@ -304,6 +335,7 @@ class SearchViewModel @Inject constructor(
                             discoverLoadingMore = false,
                             discoverResults = emptyList(),
                             pendingDiscoverResults = emptyList(),
+                            discoverPreviewRails = emptyList(),
                             discoverPage = 1,
                             discoverHasMore = true
                         )
@@ -1830,7 +1862,13 @@ class SearchViewModel @Inject constructor(
 
     private suspend fun loadDiscoverCatalogs() {
         if (_uiState.value.discoverLocation == DiscoverLocation.OFF) return
-        _uiState.update { it.copy(discoverLoading = true) }
+        discoverPreviewsJob?.cancel()
+        _uiState.update {
+            it.copy(
+                discoverLoading = true,
+                discoverPreviewRails = emptyList()
+            )
+        }
         val addons = mutableListOf<Addon>()
         addons.addAll(addonRepository.enabledAddonsNow())
         if (searchIncludeAnimeTab) {
@@ -1898,7 +1936,92 @@ class SearchViewModel @Inject constructor(
         } else {
             _uiState.update { it.copy(discoverLoading = false) }
         }
+        loadDiscoverPreviewRails()
     }
+
+    /**
+     * Carica in anticipo i primi titoli di due cataloghi reali, così le rail
+     * del Catalogo Completo hanno contenuti veri senza cambiare il catalogo
+     * selezionato nella griglia.
+     */
+    private fun loadDiscoverPreviewRails() {
+        discoverPreviewsJob?.cancel()
+        discoverPreviewsJob = viewModelScope.launch {
+            if (_uiState.value.discoverLocation == DiscoverLocation.OFF) return@launch
+            val catalogs = _uiState.value.discoverCatalogs
+            val cachedRows = catalogRepository.firstPageRows()
+            val cachedKeys = catalogs.asSequence()
+                .filter { catalog ->
+                    cachedRows.any { row -> catalog.matchesCachedRow(row) }
+                }
+                .map { it.key }
+                .toSet()
+            val targets = previewRailCatalogs(catalogs, cachedKeys)
+            if (targets.isEmpty()) return@launch
+
+            val semaphore = Semaphore(permits = 2)
+            val rails = coroutineScope {
+                targets.map { catalog ->
+                    async {
+                        semaphore.withPermit { fetchDiscoverPreviewRail(catalog) }
+                    }
+                }.awaitAll()
+            }.filterNotNull()
+
+            if (_uiState.value.discoverLocation == DiscoverLocation.OFF) return@launch
+            _uiState.update { it.copy(discoverPreviewRails = rails) }
+        }
+    }
+
+    private suspend fun fetchDiscoverPreviewRail(catalog: DiscoverCatalog): DiscoverRail? {
+        val cachedRow = catalogRepository.firstPageRows()
+            .firstOrNull { row -> catalog.matchesCachedRow(row) }
+            ?.takeIf { row -> row.items.isNotEmpty() }
+
+        val fetchedRow = if (cachedRow == null) {
+            runCatching {
+                withTimeoutOrNull(DISCOVER_PREVIEW_TIMEOUT_MS) {
+                    catalogRepository.getCatalog(
+                        addonBaseUrl = catalog.addonBaseUrl,
+                        addonId = catalog.addonId,
+                        addonName = catalog.addonName,
+                        catalogId = catalog.catalogId,
+                        catalogName = catalog.catalogName,
+                        type = catalog.apiType,
+                        skip = 0,
+                        skipStep = catalog.skipStep,
+                        supportsSkip = false
+                    ).first { it !is NetworkResult.Loading }
+                }
+            }.getOrNull()
+                ?.let { result -> (result as? NetworkResult.Success)?.data }
+        } else {
+            null
+        }
+        val row = cachedRow ?: fetchedRow ?: return null
+        val releasedRow = if (hideUnreleasedContent) {
+            row.filterReleasedItems(LocalDate.now())
+        } else {
+            row
+        }
+        val items = releasedRow.items
+            .filter { it.id.isNotBlank() }
+            .distinctBy { "${it.apiType}:${it.id}" }
+            .take(DISCOVER_PREVIEW_LIMIT)
+        if (items.isEmpty()) return null
+
+        return DiscoverRail(
+            catalogKey = catalog.key,
+            title = catalog.catalogName,
+            type = catalog.type,
+            items = items
+        )
+    }
+
+    private fun DiscoverCatalog.matchesCachedRow(row: CatalogRow): Boolean =
+        addonId == row.addonId &&
+            catalogId == row.catalogId &&
+            type == normalizeDiscoverType(row.apiType)
 
     private fun buildSearchTargets(addons: List<Addon>): List<Pair<Addon, CatalogDescriptor>> {
         val allSearchTargets = addons.flatMap { addon ->

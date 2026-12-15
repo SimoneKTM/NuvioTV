@@ -93,12 +93,15 @@ import androidx.compose.ui.res.stringResource
 @Composable
 fun CollectionEditorScreen(
     viewModel: CollectionEditorViewModel = hiltViewModel(),
+    modifier: Modifier = Modifier,
+    initialFocusRequester: FocusRequester? = null,
     onBack: () -> Unit
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
 
     val listState = rememberLazyListState()
     var lastFocusedFolderId by rememberSaveable { mutableStateOf<String?>(null) }
+    var initialFocusApplied by rememberSaveable { mutableStateOf(false) }
     val folderFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
 
     var folderToDelete by remember { mutableStateOf<CollectionFolder?>(null) }
@@ -124,24 +127,38 @@ fun CollectionEditorScreen(
         }
     }
 
+    LaunchedEffect(initialFocusRequester, uiState.isLoading) {
+        if (initialFocusRequester != null &&
+            !initialFocusApplied &&
+            !uiState.isLoading &&
+            !uiState.showFolderEditor
+        ) {
+            repeat(3) { withFrameNanos { } }
+            runCatching { initialFocusRequester.requestFocus() }
+            initialFocusApplied = true
+        }
+    }
+
     if (uiState.isLoading) {
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             LoadingIndicator()
         }
         return
     }
 
     if (uiState.showFolderEditor) {
-        FolderEditorContent(
-            viewModel = viewModel,
-            uiState = uiState
-        )
+        Box(modifier = modifier.fillMaxSize()) {
+            FolderEditorContent(
+                viewModel = viewModel,
+                uiState = uiState
+            )
+        }
         return
     }
 
     LazyColumn(
         state = listState,
-        modifier = Modifier
+        modifier = modifier
             .fillMaxSize()
             .padding(top = NuvioTheme.spacing.xxxl),
         contentPadding = PaddingValues(start = NuvioTheme.spacing.xxxl, end = NuvioTheme.spacing.xxxl, bottom = NuvioTheme.spacing.xxxl),
@@ -171,7 +188,15 @@ fun CollectionEditorScreen(
                 NuvioTextField(
                     value = uiState.title,
                     onValueChange = { viewModel.setTitle(it) },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .then(
+                            if (initialFocusRequester != null) {
+                                Modifier.focusRequester(initialFocusRequester)
+                            } else {
+                                Modifier
+                            }
+                        ),
                     placeholder = stringResource(R.string.collections_editor_placeholder_name)
                 )
                 val canSaveCollection = uiState.title.isNotBlank() && uiState.folders.isNotEmpty()

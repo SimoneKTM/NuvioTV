@@ -1463,6 +1463,26 @@
 <string name="discover_empty_no_content_subtitle">Prova un genere o un catalogo differente</string>
 <string name="discover_error_title">Impossibile caricare i contenuti</string>
 <string name="discover_error_subtitle">Controlla la connessione e riprova</string>
+<string name="discover_catalog_title">Catalogo Completo</string>
+<string name="discover_catalog_subtitle">Tutti i cataloghi della tua TV, in un unico posto</string>
+<string name="discover_filter_section">Genere e Tipologia</string>
+<string name="discover_filter_movies">Film</string>
+<string name="discover_filter_series">Serie TV</string>
+<string name="discover_filter_documentaries">Documentari</string>
+<string name="discover_filter_new_releases">Nuove Uscite</string>
+<string name="discover_watched_card_label">Le tue visioni</string>
+<string name="discover_watched_card_title">I Tuoi Più Guardati</string>
+<string name="discover_watched_card_empty">Inizia a guardare per vedere le statistiche</string>
+<string name="discover_watched_card_stats">%1$d film · %2$d serie</string>
+<string name="discover_collections_card_label">La tua libreria</string>
+<string name="discover_collections_card_title">Raccolte del Personale</string>
+<string name="discover_collections_card_empty">Nessuna collezione</string>
+<string name="discover_collections_card_count">%1$d collezioni</string>
+<string name="discover_rail_see_all">Vedi tutto</string>
+<string name="discover_rail_collections_title">Collezioni Consigliate</string>
+<string name="discover_collections_empty">Crea la tua prima collezione per vederla qui</string>
+<string name="discover_rail_add_collection">Aggiungi / Crea la Tua Collezione</string>
+<string name="discover_your_catalog_title">Il Tuo Catalogo</string>
 
     <!-- AddonManagerScreen -->
 <string name="addon_confirm_total_addons">Totale addon: %1$d</string>
