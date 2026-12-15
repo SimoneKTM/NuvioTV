@@ -2418,22 +2418,16 @@
     <string name="discover_catalog_title">Complete Catalog</string>
     <string name="discover_catalog_subtitle">Every catalog on your TV, in one place</string>
     <string name="discover_filter_section">Genre and type</string>
-    <string name="discover_filter_movies">Movies</string>
-    <string name="discover_filter_series">Series</string>
-    <string name="discover_filter_documentaries">Documentaries</string>
-    <string name="discover_filter_new_releases">New Releases</string>
-    <string name="discover_watched_card_label">Your viewing</string>
+    <string name="discover_catalog_list_title">All catalogs</string>
+    <string name="discover_catalog_list_count">%1$d available</string>
+    <string name="discover_genre_all">All</string>
+    <string name="discover_watched_card_label">Your watching</string>
     <string name="discover_watched_card_title">Your Most Watched</string>
     <string name="discover_watched_card_empty">Start watching to see your stats</string>
     <string name="discover_watched_card_stats">%1$d movies · %2$d series</string>
     <string name="discover_collections_card_label">Your library</string>
     <string name="discover_collections_card_title">Personal Collections</string>
-    <string name="discover_collections_card_empty">No collections yet</string>
-    <string name="discover_collections_card_count">%1$d collections</string>
-    <string name="discover_rail_see_all">See all</string>
-    <string name="discover_rail_collections_title">Recommended Collections</string>
-    <string name="discover_collections_empty">Create your first collection to see it here</string>
-    <string name="discover_rail_add_collection">Add / Create Your Collection</string>
+    <string name="discover_collections_card_action">Open your watchlist, lists and favorites</string>
     <string name="discover_your_catalog_title">Your Catalog</string>
 
     <!-- AddonManagerScreen -->

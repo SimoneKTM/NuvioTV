@@ -60,6 +60,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -126,6 +127,7 @@ private fun LibraryListTab.localizedTitle(): String {
 fun LibraryScreen(
     viewModel: LibraryViewModel = hiltViewModel(),
     showBuiltInHeader: Boolean = true,
+    contentStartPadding: Dp = 72.dp,
     onNavigateToDetail: (String, String, String?) -> Unit,
     onCloudPlaybackResolved: (CloudLibraryPlaybackInfo) -> Unit = {}
 ) {
@@ -277,8 +279,10 @@ fun LibraryScreen(
                 false
             },
         // 72dp: la rail laterale nera è larga 64dp; 48dp lasciava la prima
-        // colonna parzialmente sotto la colonna nera.
-        contentPadding = PaddingValues(start = 72.dp, end = NuvioTheme.spacing.xxxl, top = NuvioTheme.spacing.xl, bottom = NuvioTheme.spacing.xxl),
+        // colonna parzialmente sotto la colonna nera. Quando la Libreria è
+        // incorporata in Scopri, il chiamante passa l'ingombro reale della
+        // sidebar (72dp chiusa, 240dp aperta).
+        contentPadding = PaddingValues(start = contentStartPadding, end = NuvioTheme.spacing.xxxl, top = NuvioTheme.spacing.xl, bottom = NuvioTheme.spacing.xxl),
         horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.md),
         verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.lg)
     ) {

@@ -36,10 +36,6 @@ data class SearchUiState(
     val pendingDiscoverResults: List<MetaPreview> = emptyList(),
     val discoverHasMore: Boolean = true,
     val discoverPage: Int = 1,
-    /** Rail reali del Catalogo Completo: primi titoli di cataloghi già installati. */
-    val discoverPreviewRails: List<DiscoverRail> = emptyList(),
-    /** Ultimi titoli visti, usati dalla card "I Tuoi Più Guardati". */
-    val discoverRecentWatched: List<DiscoverRecentWatch> = emptyList(),
     val posterLabelsEnabled: Boolean = true,
     val catalogTypeSuffixEnabled: Boolean = true,
     val posterCardWidthDp: Int = 126,
@@ -77,20 +73,4 @@ data class DiscoverCatalog(
     val genres: List<String>,
     val supportsSkip: Boolean,
     val skipStep: Int
-)
-
-@Immutable
-data class DiscoverRail(
-    val catalogKey: String,
-    val title: String,
-    val type: String,
-    val items: List<MetaPreview>
-)
-
-@Immutable
-data class DiscoverRecentWatch(
-    val contentId: String,
-    val title: String,
-    val poster: String?,
-    val contentType: String
 )

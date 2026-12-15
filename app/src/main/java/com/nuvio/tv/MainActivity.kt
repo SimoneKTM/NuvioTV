@@ -1024,7 +1024,6 @@ class MainActivity : ComponentActivity() {
                     val strNavHome = stringResource(R.string.nav_home)
                     val strNavAnime = stringResource(R.string.nav_anime)
                     val strNavSearch = stringResource(R.string.nav_search)
-                    val strNavLibrary = stringResource(R.string.nav_library)
                     val strNavLiveTv = stringResource(R.string.nav_live_tv)
                     val strNavExtra = stringResource(R.string.nav_extra)
                     val strNavCalendar = stringResource(R.string.nav_calendar)
@@ -1046,14 +1045,12 @@ class MainActivity : ComponentActivity() {
                         strNavHome,
                         strNavAnime,
                         strNavSearch,
-                        strNavLibrary,
                         strNavLiveTv,
                         strNavSettings,
                         mainUiPrefs.animeTabVisible,
                         mainUiPrefs.liveTvTabVisible,
                         mainUiPrefs.extraTabVisible,
                         mainUiPrefs.calendarTabVisible,
-                        mainUiPrefs.libraryTabVisible,
                         mainUiPrefs.extraTabLogoIndex,
                         mainUiPrefs.extraTabName
                     ) {
@@ -1091,15 +1088,6 @@ class MainActivity : ComponentActivity() {
                                     iconRes = R.raw.sidebar_search
                                 )
                             )
-                            if (mainUiPrefs.libraryTabVisible) {
-                            add(
-                                DrawerItem(
-                                    route = Screen.Library.route,
-                                    label = strNavLibrary,
-                                    iconRes = R.raw.sidebar_library
-                                )
-                            )
-                            }
                             if (mainUiPrefs.liveTvTabVisible) {
                             add(
                                 DrawerItem(
@@ -1857,15 +1845,12 @@ private fun ModernSidebarScaffold(
         selectedDrawerRoute
     }
 
-    // Rail laterale stile Prime Video: solo le utility (Cerca, Libreria,
-    // Live TV, Impostazioni). Le sezioni vivono nella barra alta; il rail
-    // è sempre visibile a icone nude e non si espande mai con le etichette:
-    // BACK ci porta il focus sopra, un secondo BACK esce dall'app.
+    // Rail laterale stile Prime Video: solo le utility (Cerca, Live TV,
+    // Impostazioni). La Libreria è incorporata in Scopri.
     val primeRailRoutes = remember {
         setOf(
             Screen.Home.route,
             Screen.Search.route,
-            Screen.Library.route,
             Screen.LiveTv.route,
             Screen.Settings.route
         )
