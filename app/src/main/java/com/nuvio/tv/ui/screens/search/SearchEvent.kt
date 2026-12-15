@@ -21,6 +21,7 @@ sealed interface SearchEvent {
     data class DiscoverCatalogChanged(val catalogKey: String) : SearchEvent
     data class DiscoverGenreChanged(val genre: String?) : SearchEvent
     data object LoadMoreDiscoverResults : SearchEvent
+    data object RetryDiscoverLoadMore : SearchEvent
 
     // ---- Ricerca Ispirazione (mood) ----
     data class MoodFiltersChanged(val filters: MoodFilters) : SearchEvent

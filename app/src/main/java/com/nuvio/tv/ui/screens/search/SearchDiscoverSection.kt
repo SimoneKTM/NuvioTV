@@ -26,8 +26,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -45,6 +43,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -69,6 +68,7 @@ import androidx.tv.material3.Icon
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 
 private val DISCOVER_TYPE_ORDER = listOf("movie", "tv", "anime", "altro")
 
@@ -111,7 +111,7 @@ internal fun DiscoverSection(
         discoverCatalogs.filter { it.type == selectedType }
     }
     val selectedCatalog = discoverCatalogs.find { it.key == selectedCatalogKey }
-    val availableGenres = selectedCatalog?.genres ?: emptyList()
+    val availableGenres = uiState.discoverAvailableGenres
     val duplicatedCatalogNames = remember(catalogsForType) {
         catalogsForType
             .groupingBy { it.catalogName }
@@ -140,6 +140,35 @@ internal fun DiscoverSection(
         }
     }
 
+    // Un solo effetto sorveglia il fondo della griglia: prima ogni card vicina
+    // al fondo lanciava il proprio LoadMore nello stesso frame, moltiplicando
+    // le richieste per la stessa pagina.
+    LaunchedEffect(
+        gridState,
+        results.size,
+        uiState.discoverHasMore,
+        uiState.discoverLoadingMore,
+        uiState.discoverLoadMoreError
+    ) {
+        if (results.isEmpty() || !uiState.discoverHasMore || uiState.discoverLoadingMore ||
+            uiState.discoverLoadMoreError
+        ) {
+            return@LaunchedEffect
+        }
+        snapshotFlow {
+            val layoutInfo = gridState.layoutInfo
+            val lastVisibleIndex = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            layoutInfo.totalItemsCount > 0 &&
+                lastVisibleIndex >= layoutInfo.totalItemsCount - 6
+        }
+            .distinctUntilChanged()
+            .collect { nearEnd ->
+                if (nearEnd) {
+                    onEvent(SearchEvent.LoadMoreDiscoverResults)
+                }
+            }
+    }
+
     LazyVerticalGrid(
         columns = GridCells.Adaptive(minSize = posterCardStyle.width),
         state = gridState,
@@ -155,10 +184,6 @@ internal fun DiscoverSection(
             .fillMaxSize()
             .onFocusChanged { focusInside = it.hasFocus }
     ) {
-        item(span = { GridItemSpan(maxLineSpan) }) {
-            CatalogHeader(showSubtitle = showBuiltInHeader)
-        }
-
         item(span = { GridItemSpan(maxLineSpan) }) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -284,20 +309,16 @@ internal fun DiscoverSection(
                             style = MaterialTheme.typography.labelLarge,
                             color = NuvioTheme.colors.TextTertiary
                         )
-                        LazyRow(
-                            horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm),
+                            verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm)
                         ) {
-                            item(key = "__default__") {
-                                DiscoverChoiceChip(
-                                    label = stringResource(R.string.discover_genre_all),
-                                    selected = selectedGenre == null,
-                                    onClick = { onEvent(SearchEvent.DiscoverGenreChanged(null)) }
-                                )
-                            }
-                            items(
-                                items = availableGenres,
-                                key = { genre -> genre }
-                            ) { genre ->
+                            DiscoverChoiceChip(
+                                label = stringResource(R.string.discover_genre_all),
+                                selected = selectedGenre == null,
+                                onClick = { onEvent(SearchEvent.DiscoverGenreChanged(null)) }
+                            )
+                            availableGenres.forEach { genre ->
                                 DiscoverChoiceChip(
                                     label = localizedGenreLabel(context, genre),
                                     selected = selectedGenre == genre,
@@ -365,17 +386,7 @@ internal fun DiscoverSection(
                     itemsIndexed(
                         items = results,
                         key = { _, item -> "${item.apiType}:${item.id}" }
-                    ) { index, item ->
-                        if (index >= results.size - 6 &&
-                            uiState.discoverHasMore &&
-                            uiState.pendingDiscoverResults.isEmpty() &&
-                            !uiState.discoverLoadingMore
-                        ) {
-                            LaunchedEffect(results.size) {
-                                onEvent(SearchEvent.LoadMoreDiscoverResults)
-                            }
-                        }
-
+                    ) { _, item ->
                         GridContentCard(
                             item = item,
                             onClick = {
@@ -406,27 +417,31 @@ internal fun DiscoverSection(
                             }
                         }
                     }
+
+                    if (uiState.discoverLoadMoreError) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.md),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.discover_load_more_error),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = NuvioTheme.colors.TextTertiary
+                                )
+                                DiscoverChoiceChip(
+                                    label = stringResource(R.string.action_retry),
+                                    selected = false,
+                                    onClick = {
+                                        onEvent(SearchEvent.RetryDiscoverLoadMore)
+                                    }
+                                )
+                            }
+                        }
+                    }
                 }
             }
-        }
-    }
-}
-
-@OptIn(ExperimentalTvMaterial3Api::class)
-@Composable
-private fun CatalogHeader(showSubtitle: Boolean = true) {
-    Column(verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs)) {
-        Text(
-            text = stringResource(R.string.discover_catalog_title),
-            style = MaterialTheme.typography.headlineMedium,
-            color = NuvioTheme.colors.TextPrimary
-        )
-        if (showSubtitle) {
-            Text(
-                text = stringResource(R.string.discover_catalog_subtitle),
-                style = MaterialTheme.typography.bodyLarge,
-                color = NuvioTheme.colors.TextSecondary
-            )
         }
     }
 }

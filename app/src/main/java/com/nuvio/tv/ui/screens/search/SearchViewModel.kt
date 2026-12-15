@@ -109,6 +109,14 @@ class SearchViewModel @Inject constructor(
     private var activeSearchQuery: String? = null
     private var searchGeneration = 0L
     private var discoverJob: Job? = null
+    // Guard sincrono: discoverLoadingMore viene impostato solo dentro la
+    // coroutine, quindi piu' card vicine al fondo possono superare il
+    // controllo nello stesso frame e duplicare la richiesta.
+    private var discoverLoadMoreInFlight = false
+    // Ogni fetch riceve un token: solo il job piu' recente puo' azzerare il
+    // guard. Senza token, il completion handler di un job cancellato sblocca
+    // il flag mentre la richiesta nuova e' ancora in volo (richieste duplicate).
+    private var discoverFetchGeneration = 0
     private var catalogRowsUpdateJob: Job? = null
     private var suggestionJob: Job? = null
     private var liveSearchJob: Job? = null
@@ -132,8 +140,14 @@ class SearchViewModel @Inject constructor(
     private var savedDiscoverKey: String? = null
 
     private companion object {
-        const val DISCOVER_INITIAL_LIMIT = 100
-        const val DISCOVER_SHOW_MORE_BATCH = 50
+        /**
+         * Valori che alcuni addon mettono tra le opzioni "genre" ma che non
+         * sono generi veri ("None" nei cataloghi Top 10, "All", ecc.).
+         */
+        val DISCOVER_GENRE_PLACEHOLDERS = setOf(
+            "none", "nessuno", "n/a", "na", "all", "any", "qualsiasi", "tutti"
+        )
+
         /**
          * Suggestions used to start catalog queries 100 ms before live search, so the same query
          * was fetched twice in parallel (suggestions + search) and the addon could answer the
@@ -221,7 +235,9 @@ class SearchViewModel @Inject constructor(
                             discoverInitialized = false,
                             discoverLoading = false,
                             discoverResults = emptyList(),
-                            pendingDiscoverResults = emptyList()
+                            discoverAllResults = emptyList(),
+                            discoverAvailableGenres = emptyList(),
+                            discoverNextSkip = 0
                         )
                     }
                 }
@@ -303,8 +319,9 @@ class SearchViewModel @Inject constructor(
                             discoverLoading = wasDiscoverInitialized,
                             discoverLoadingMore = false,
                             discoverResults = emptyList(),
-                            pendingDiscoverResults = emptyList(),
-                            discoverPage = 1,
+                            discoverAllResults = emptyList(),
+                            discoverAvailableGenres = emptyList(),
+                            discoverNextSkip = 0,
                             discoverHasMore = true
                         )
                     }
@@ -349,8 +366,9 @@ class SearchViewModel @Inject constructor(
                 selectedDiscoverCatalogKey = catalog?.key,
                 selectedDiscoverGenre = null,
                 discoverResults = emptyList(),
-                pendingDiscoverResults = emptyList(),
-                discoverPage = 1,
+                discoverAllResults = emptyList(),
+                discoverAvailableGenres = catalog?.genres.orEmpty(),
+                discoverNextSkip = 0,
                 discoverHasMore = true,
                 discoverLoading = true
             )
@@ -366,8 +384,9 @@ class SearchViewModel @Inject constructor(
                 selectedDiscoverCatalogKey = catalogKey,
                 selectedDiscoverGenre = null,
                 discoverResults = emptyList(),
-                pendingDiscoverResults = emptyList(),
-                discoverPage = 1,
+                discoverAllResults = emptyList(),
+                discoverAvailableGenres = catalog?.genres.orEmpty(),
+                discoverNextSkip = 0,
                 discoverHasMore = true,
                 discoverLoading = true,
                 selectedDiscoverType = catalog?.type ?: it.selectedDiscoverType
@@ -377,12 +396,29 @@ class SearchViewModel @Inject constructor(
     }
 
     private fun onDiscoverGenreChanged(genre: String?) {
+        val state = _uiState.value
+        val catalog = state.discoverCatalogs.find { it.key == state.selectedDiscoverCatalogKey }
+        val serverGenres = catalog?.genres.orEmpty()
+
+        // Catalogo senza extra "genre": il filtro viene applicato ai contenuti
+        // già caricati, senza rimandare la stessa pagina al server.
+        if (catalog != null && serverGenres.isEmpty()) {
+            _uiState.update {
+                it.copy(
+                    selectedDiscoverGenre = genre,
+                    discoverResults = filterDiscoverByGenre(it.discoverAllResults, genre)
+                )
+            }
+            return
+        }
+
         _uiState.update {
             it.copy(
                 selectedDiscoverGenre = genre,
                 discoverResults = emptyList(),
-                pendingDiscoverResults = emptyList(),
-                discoverPage = 1,
+                discoverAllResults = emptyList(),
+                discoverAvailableGenres = serverGenres,
+                discoverNextSkip = 0,
                 discoverHasMore = true,
                 discoverLoading = true
             )
@@ -392,25 +428,44 @@ class SearchViewModel @Inject constructor(
 
     private fun loadMoreDiscoverResults() {
         val state = _uiState.value
-        if (state.discoverLoadingMore || !state.discoverHasMore) return
-        if (state.pendingDiscoverResults.isNotEmpty()) {
-            val newVisible = state.discoverResults + state.pendingDiscoverResults
-            _uiState.update {
-                it.copy(
-                    discoverResults = newVisible,
-                    pendingDiscoverResults = emptyList(),
-                    discoverLoadingMore = false
-                )
-            }
-            if (newVisible.size >= DISCOVER_INITIAL_LIMIT) {
-                fetchDiscoverContent(reset = false)
-            }
+        if (state.discoverLoading || state.discoverLoadingMore || !state.discoverHasMore ||
+            state.discoverLoadMoreError || discoverLoadMoreInFlight
+        ) {
+            android.util.Log.d(
+                "SearchVM",
+                "loadMore ignored inFlight=$discoverLoadMoreInFlight loading=${state.discoverLoading} " +
+                    "loadingMore=${state.discoverLoadingMore} hasMore=${state.discoverHasMore} " +
+                    "size=${state.discoverResults.size} nextSkip=${state.discoverNextSkip}"
+            )
             return
         }
+        discoverLoadMoreInFlight = true
+        android.util.Log.d(
+            "SearchVM",
+            "loadMore start size=${state.discoverResults.size} nextSkip=${state.discoverNextSkip}"
+        )
+        fetchDiscoverContent(reset = false)
+    }
+
+    /**
+     * Riprova manuale dopo un errore di paginazione (es. HTTP 429).
+     * Non riparte da sola per non martellare l'addon.
+     */
+    private fun retryDiscoverLoadMore() {
+        val state = _uiState.value
+        if (discoverLoadMoreInFlight || state.discoverLoading || state.discoverLoadingMore) return
+        _uiState.update {
+            it.copy(
+                discoverLoadMoreError = false,
+                discoverHasMore = true
+            )
+        }
+        discoverLoadMoreInFlight = true
         fetchDiscoverContent(reset = false)
     }
 
     private fun fetchDiscoverContent(reset: Boolean) {
+        val generation = ++discoverFetchGeneration
         discoverJob?.cancel()
         discoverJob = viewModelScope.launch {
             val state = _uiState.value
@@ -420,15 +475,25 @@ class SearchViewModel @Inject constructor(
             val addon = addons.find { it.id == catalog.addonId } ?: return@launch
 
             if (reset) {
-                _uiState.update { it.copy(discoverLoading = true) }
+                _uiState.update {
+                    it.copy(discoverLoading = true, discoverLoadMoreError = false)
+                }
             } else {
                 _uiState.update { it.copy(discoverLoadingMore = true) }
             }
 
-            val page = if (reset) 1 else state.discoverPage
-            val skip = if (reset) 0 else (page - 1) * catalog.skipStep
+            // I cataloghi Stremio non usano sempre skipStep come passo reale:
+            // AIOMetadata, per esempio, restituisce 20 elementi anche quando
+            // pageSize è 50. Il prossimo offset è quindi quello restituito
+            // dalla riga (skip + elementi ricevuti), non un multiplo fisso.
+            val skip = if (reset) 0 else state.discoverNextSkip
+            val serverGenres = catalog.genres
             val extraArgs = mutableMapOf<String, String>()
-            state.selectedDiscoverGenre?.takeIf { it != "__default__" }?.let { extraArgs["genre"] = it }
+            // Il genere va al server solo se il catalogo lo dichiara davvero:
+            // per gli altri il filtro è applicato ai risultati caricati.
+            state.selectedDiscoverGenre
+                ?.takeIf { it != "__default__" && serverGenres.isNotEmpty() }
+                ?.let { extraArgs["genre"] = it }
 
             try {
                 catalogRepository.getCatalog(
@@ -449,24 +514,47 @@ class SearchViewModel @Inject constructor(
                                 .filter { item -> _uiState.value.discoverLocation != DiscoverLocation.OFF }
                                 .distinctBy { "${it.apiType}:${it.id}" }
 
-                            val visible = if (reset) {
-                                items.take(DISCOVER_INITIAL_LIMIT)
-                            } else {
-                                state.discoverResults + items.take(DISCOVER_INITIAL_LIMIT - state.discoverResults.size)
-                            }
-                            val pending = if (reset) {
-                                items.drop(DISCOVER_INITIAL_LIMIT)
-                            } else {
-                                items.drop(DISCOVER_INITIAL_LIMIT - state.discoverResults.size)
-                            }
-                            val hasMore = catalog.supportsSkip && (items.size >= catalog.skipStep || pending.isNotEmpty())
+                            _uiState.update { current ->
+                                val previous = if (reset) emptyList() else current.discoverAllResults
+                                val previousKeys = previous
+                                    .mapTo(HashSet()) { "${it.apiType}:${it.id}" }
+                                val fresh = items.filterNot {
+                                    "${it.apiType}:${it.id}" in previousKeys
+                                }
+                                val allItems = previous + fresh
 
-                            _uiState.update {
-                                it.copy(
+                                val availableGenres = if (serverGenres.isNotEmpty()) {
+                                    serverGenres
+                                } else {
+                                    sanitizeDiscoverGenres(allItems.flatMap { it.genres })
+                                }
+                                // Se un genere ricavato dai risultati non esiste
+                                // più (catalogo cambiato o pagina diversa), il
+                                // filtro torna su "Tutti".
+                                val requestedGenre = current.selectedDiscoverGenre
+                                val effectiveGenre = requestedGenre?.takeIf { genre ->
+                                    availableGenres.any { it.equals(genre, ignoreCase = true) }
+                                }
+                                val visible = if (serverGenres.isNotEmpty()) {
+                                    allItems
+                                } else {
+                                    filterDiscoverByGenre(allItems, effectiveGenre)
+                                }
+                                // Una pagina che non porta nessun elemento nuovo
+                                // significa che il catalogo ha smesso di avanzare.
+                                val canAdvance = reset || fresh.isNotEmpty()
+                                val nextSkip = result.data.nextSkip
+                                    .takeIf { it > skip }
+                                    ?: (skip + items.size)
+
+                                current.copy(
                                     discoverResults = visible,
-                                    pendingDiscoverResults = pending,
-                                    discoverPage = page + 1,
-                                    discoverHasMore = hasMore,
+                                    discoverAllResults = allItems,
+                                    discoverAvailableGenres = availableGenres,
+                                    selectedDiscoverGenre = effectiveGenre,
+                                    discoverNextSkip = nextSkip,
+                                    discoverHasMore = result.data.hasMore && canAdvance,
+                                    discoverLoadMoreError = false,
                                     discoverLoading = false,
                                     discoverLoadingMore = false
                                 )
@@ -477,7 +565,11 @@ class SearchViewModel @Inject constructor(
                             _uiState.update {
                                 it.copy(
                                     discoverLoading = false,
-                                    discoverLoadingMore = false
+                                    discoverLoadingMore = false,
+                                    // Niente retry automatico: un 429 in loop
+                                    // peggiora il rate limit e lascia i poster neri.
+                                    discoverHasMore = if (reset) it.discoverHasMore else false,
+                                    discoverLoadMoreError = true
                                 )
                             }
                         }
@@ -490,11 +582,43 @@ class SearchViewModel @Inject constructor(
                     _uiState.update {
                         it.copy(
                             discoverLoading = false,
-                            discoverLoadingMore = false
+                            discoverLoadingMore = false,
+                            discoverHasMore = if (reset) it.discoverHasMore else false,
+                            discoverLoadMoreError = true
                         )
                     }
                 }
             }
+        }
+        discoverJob?.invokeOnCompletion {
+            if (generation == discoverFetchGeneration) {
+                android.util.Log.d("SearchVM", "discover fetch job completed, inFlight=false")
+                discoverLoadMoreInFlight = false
+            }
+        }
+    }
+
+    /**
+     * "None", "All" e simili sono segnaposto che alcuni addon mettono tra le
+     * opzioni del genere: non sono filtri reali e vanno tolti dall'elenco.
+     */
+    private fun sanitizeDiscoverGenres(genres: List<String>): List<String> =
+        genres.asSequence()
+            .map { it.trim() }
+            .filter { genre ->
+                genre.isNotEmpty() && genre.lowercase() !in DISCOVER_GENRE_PLACEHOLDERS
+            }
+            .distinctBy { it.lowercase() }
+            .sortedBy { it.lowercase() }
+            .toList()
+
+    private fun filterDiscoverByGenre(
+        items: List<MetaPreview>,
+        genre: String?
+    ): List<MetaPreview> {
+        if (genre == null || genre == "__default__") return items
+        return items.filter { item ->
+            item.genres.any { itemGenre -> itemGenre.equals(genre, ignoreCase = true) }
         }
     }
 
@@ -518,6 +642,7 @@ class SearchViewModel @Inject constructor(
             is SearchEvent.DiscoverCatalogChanged -> onDiscoverCatalogChanged(event.catalogKey)
             is SearchEvent.DiscoverGenreChanged -> onDiscoverGenreChanged(event.genre)
             SearchEvent.LoadMoreDiscoverResults -> loadMoreDiscoverResults()
+            SearchEvent.RetryDiscoverLoadMore -> retryDiscoverLoadMore()
             is SearchEvent.MoodFiltersChanged -> onMoodFiltersChanged(event.filters)
             is SearchEvent.MoodDiscoveryChanged -> onMoodDiscoveryChanged(event.discovery)
             is SearchEvent.RemoveMoodChip -> onRemoveMoodChip(event.chip)
@@ -1865,10 +1990,12 @@ class SearchViewModel @Inject constructor(
                         catalogName = catalog.name,
                         type = normalizeDiscoverType(catalog.apiType),
                         apiType = catalog.apiType,
-                        genres = catalog.extra
-                            .firstOrNull { it.name.equals("genre", ignoreCase = true) }
-                            ?.options
-                            ?: emptyList(),
+                        genres = sanitizeDiscoverGenres(
+                            catalog.extra
+                                .firstOrNull { it.name.equals("genre", ignoreCase = true) }
+                                ?.options
+                                .orEmpty()
+                        ),
                         supportsSkip = catalog.supportsExtra("skip"),
                         skipStep = catalog.skipStep()
                     )
@@ -1882,6 +2009,11 @@ class SearchViewModel @Inject constructor(
             ?: discoverCatalogs.firstOrNull()?.type
             ?: "movie"
 
+        val selectedCatalogGenres = discoverCatalogs
+            .find { it.key == selectedKey }
+            ?.genres
+            .orEmpty()
+
         _uiState.update {
             it.copy(
                 installedAddons = addons,
@@ -1889,7 +2021,12 @@ class SearchViewModel @Inject constructor(
                 discoverCatalogs = discoverCatalogs,
                 selectedDiscoverType = selectedType,
                 selectedDiscoverCatalogKey = selectedKey,
-                selectedDiscoverGenre = null
+                selectedDiscoverGenre = null,
+                discoverResults = emptyList(),
+                discoverAllResults = emptyList(),
+                discoverAvailableGenres = selectedCatalogGenres,
+                discoverNextSkip = 0,
+                discoverHasMore = true
             )
         }
 

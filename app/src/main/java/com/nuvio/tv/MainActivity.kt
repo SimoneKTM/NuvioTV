@@ -1861,8 +1861,9 @@ private fun ModernSidebarScaffold(
     var primeRailHasFocus by remember { mutableStateOf(false) }
     val sidebarScope = rememberCoroutineScope()
     val focusPrimeRail: () -> Boolean = {
-        val targetRoute = primeRailItems.firstOrNull { it.route == currentRoute }?.route
-            ?: selectedDrawerRoute?.takeIf { route -> primeRailItems.any { it.route == route } }
+        // Il primo ingresso nel rail parte sempre dalla lente di ricerca,
+        // indipendentemente dalla sezione corrente (Home, Live TV, Impostazioni).
+        val targetRoute = primeRailItems.firstOrNull { it.route == Screen.Search.route }?.route
             ?: primeRailItems.firstOrNull()?.route
         if (targetRoute != null) {
             // Mentre il contenuto di una sezione ha il focus il rail è

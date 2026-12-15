@@ -33,9 +33,15 @@ data class SearchUiState(
     val selectedDiscoverCatalogKey: String? = null,
     val selectedDiscoverGenre: String? = null,
     val discoverResults: List<MetaPreview> = emptyList(),
-    val pendingDiscoverResults: List<MetaPreview> = emptyList(),
+    /** Tutti gli elementi caricati, prima del filtro genere applicato lato TV. */
+    val discoverAllResults: List<MetaPreview> = emptyList(),
+    /** Generi reali del catalogo scelto (server o ricavati dagli elementi caricati). */
+    val discoverAvailableGenres: List<String> = emptyList(),
     val discoverHasMore: Boolean = true,
-    val discoverPage: Int = 1,
+    /** Offset del prossimo blocco: segue il nextSkip restituito dal catalogo. */
+    val discoverNextSkip: Int = 0,
+    /** True quando l'addon ha rifiutato la pagina: niente retry automatico. */
+    val discoverLoadMoreError: Boolean = false,
     val posterLabelsEnabled: Boolean = true,
     val catalogTypeSuffixEnabled: Boolean = true,
     val posterCardWidthDp: Int = 126,
