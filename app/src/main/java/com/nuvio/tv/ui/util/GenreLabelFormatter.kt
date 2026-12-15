@@ -33,7 +33,9 @@ private val GENRE_LABEL_ALIASES = mapOf(
     "sci-fi" to "science fiction",
     "sci fi & fantasy" to "sci-fi & fantasy",
     "kids tv" to "kids",
-    "children" to "kids"
+    "children" to "kids",
+    // AIOMetadata localizza "TV Movie" in italiano come "televisione film".
+    "televisione film" to "tv movie"
 )
 private fun canonicalGenreKey(genre: String): String {
     val key = genre.lowercase().trim()
