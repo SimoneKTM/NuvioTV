@@ -1,5 +1,6 @@
 package com.nuvio.tv.ui.screens.search
 
+import com.nuvio.tv.LocalFocusPrimeRail
 import com.nuvio.tv.R
 import com.nuvio.tv.domain.model.MetaPreview
 import com.nuvio.tv.ui.components.EmptyScreenState
@@ -54,6 +55,11 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -98,6 +104,9 @@ internal fun DiscoverSection(
     val selectedGenre = uiState.selectedDiscoverGenre
     val results = uiState.discoverResults
     val context = LocalContext.current
+    // Ingresso nel rail da Scopri: come nella griglia di Cerca, SINISTRA
+    // dalla prima colonna (o dalla card Raccolte Personali) aggancia il rail.
+    val focusPrimeRail = LocalFocusPrimeRail.current
 
     val availableTypes = remember(discoverCatalogs) {
         discoverCatalogs
@@ -124,6 +133,9 @@ internal fun DiscoverSection(
     val collectionsFocusRequester = remember { FocusRequester() }
     val firstTypeFocusRequester = remember { FocusRequester() }
     var focusInside by remember { mutableStateOf(false) }
+    // Header della griglia: hero (0), filtro tipo (1), cataloghi (2),
+    // generi (3, solo se presenti), titolo catalogo (3 o 4), poi i risultati.
+    val resultsStartIndex = if (availableGenres.isNotEmpty()) 5 else 4
 
     // Il primo fuoco va sulla card "Raccolte Personali": è l'unico elemento
     // interattivo della riga in alto e da lì si scende su Film / Serie TV.
@@ -197,6 +209,24 @@ internal fun DiscoverSection(
                 CollectionsHeroCard(
                     modifier = Modifier
                         .weight(1f)
+                        .then(
+                            if (focusPrimeRail != null) {
+                                // SINISTRA dalla card (la card a sinistra non è
+                                // focusabile) entra nel rail sulla lente di Cerca.
+                                Modifier.onPreviewKeyEvent { keyEvent ->
+                                    if (keyEvent.type == KeyEventType.KeyDown &&
+                                        keyEvent.key == Key.DirectionLeft
+                                    ) {
+                                        focusPrimeRail()
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                            } else {
+                                Modifier
+                            }
+                        )
                         .focusRequester(collectionsFocusRequester)
                         .then(
                             if (availableTypes.isNotEmpty()) {
@@ -386,7 +416,7 @@ internal fun DiscoverSection(
                     itemsIndexed(
                         items = results,
                         key = { _, item -> "${item.apiType}:${item.id}" }
-                    ) { _, item ->
+                    ) { index, item ->
                         GridContentCard(
                             item = item,
                             onClick = {
@@ -401,7 +431,42 @@ internal fun DiscoverSection(
                             },
                             posterCardStyle = posterCardStyle,
                             isWatched = item.isWatchedIn(watchedMovieIds, watchedSeriesIds),
-                            modifier = Modifier.width(posterCardStyle.width)
+                            modifier = Modifier
+                                .width(posterCardStyle.width)
+                                .then(
+                                    if (focusPrimeRail != null) {
+                                        // Come nella griglia di Cerca: SINISTRA
+                                        // dalla prima colonna entra nel rail sulla
+                                        // lente; nelle altre colonne resta il
+                                        // normale spostamento geometrico.
+                                        Modifier.onPreviewKeyEvent { keyEvent ->
+                                            if (keyEvent.type == KeyEventType.KeyDown &&
+                                                keyEvent.key == Key.DirectionLeft
+                                            ) {
+                                                val gridIndex = resultsStartIndex + index
+                                                val itemInfo = gridState.layoutInfo
+                                                    .visibleItemsInfo
+                                                    .firstOrNull { it.index == gridIndex }
+                                                val hasLeftSibling = itemInfo != null &&
+                                                    gridState.layoutInfo.visibleItemsInfo.any { other ->
+                                                        other.index != gridIndex &&
+                                                            other.offset.y == itemInfo.offset.y &&
+                                                            other.offset.x < itemInfo.offset.x
+                                                    }
+                                                if (itemInfo != null && !hasLeftSibling) {
+                                                    focusPrimeRail()
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                    } else {
+                                        Modifier
+                                    }
+                                )
                         )
                     }
 

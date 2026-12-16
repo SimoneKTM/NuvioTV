@@ -1115,9 +1115,16 @@ class MainActivity : ComponentActivity() {
                             )
                         }
                     }
-                    val selectedDrawerRoute = drawerItems.firstOrNull { item ->
-                        currentRoute == item.route || currentRoute?.startsWith("${item.route}/") == true
-                    }?.route
+                    // Scopri vive come rotta separata ma appartiene alla voce
+                    // Cerca (lente): rail e sidebar devono indicarla come attiva
+                    // e usarla come punto di ingresso, come per le altre tab.
+                    val selectedDrawerRoute = if (currentRoute == Screen.Discover.route) {
+                        Screen.Search.route
+                    } else {
+                        drawerItems.firstOrNull { item ->
+                            currentRoute == item.route || currentRoute?.startsWith("${item.route}/") == true
+                        }?.route
+                    }
                     val selectedDrawerItem = drawerItems.firstOrNull { it.route == selectedDrawerRoute } ?: drawerItems.first()
 
                     val updateViewModel: UpdateViewModel = hiltViewModel(this@MainActivity)
@@ -1861,9 +1868,11 @@ private fun ModernSidebarScaffold(
     var primeRailHasFocus by remember { mutableStateOf(false) }
     val sidebarScope = rememberCoroutineScope()
     val focusPrimeRail: () -> Boolean = {
-        // Il primo ingresso nel rail parte sempre dalla lente di ricerca,
-        // indipendentemente dalla sezione corrente (Home, Live TV, Impostazioni).
-        val targetRoute = primeRailItems.firstOrNull { it.route == Screen.Search.route }?.route
+        // Ogni tab entra nel rail dalla propria icona; Scopri, che non ha
+        // una voce dedicata, ricade sulla lente di Cerca tramite
+        // selectedDrawerRoute (mappata sopra).
+        val targetRoute = primeRailItems.firstOrNull { it.route == currentRoute }?.route
+            ?: selectedDrawerRoute?.takeIf { route -> primeRailItems.any { it.route == route } }
             ?: primeRailItems.firstOrNull()?.route
         if (targetRoute != null) {
             // Mentre il contenuto di una sezione ha il focus il rail è
@@ -1937,7 +1946,9 @@ private fun ModernSidebarScaffold(
     // invece della casetta di Home più vicina in Y.
     LaunchedEffect(currentRoute, primeRailHasFocus, isSidebarExpanded) {
         PrimeRailFocusGuard.railFocusSearchExcluded.value =
-            if (currentRoute in sectionRoutes || currentRoute in primeRailRoutes) {
+            if (currentRoute in sectionRoutes || currentRoute in primeRailRoutes ||
+                currentRoute == Screen.Discover.route
+            ) {
                 !primeRailHasFocus && !isSidebarExpanded
             } else {
                 false
