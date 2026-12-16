@@ -133,22 +133,26 @@ internal fun DiscoverSection(
     val collectionsFocusRequester = remember { FocusRequester() }
     val firstTypeFocusRequester = remember { FocusRequester() }
     var focusInside by remember { mutableStateOf(false) }
+    var collectionsFocused by remember { mutableStateOf(false) }
     // Header della griglia: hero (0), filtro tipo (1), cataloghi (2),
-    // generi (3, solo se presenti), titolo catalogo (3 o 4), poi i risultati.
+    // generi (3, solo se presenti), sottotitolo catalogo (3 o 4), poi i risultati.
     val resultsStartIndex = if (availableGenres.isNotEmpty()) 5 else 4
 
     // Il primo fuoco va sulla card "Raccolte Personali": è l'unico elemento
     // interattivo della riga in alto e da lì si scende su Film / Serie TV.
-    // Il retry copre i primi frame in cui la griglia non è ancora agganciata
-    // al focus system (o la sidebar ha il fuoco).
+    // Se la griglia riparte da una posizione salvata più in basso, la card in
+    // cima non è composta e il focus non può agganciarla: prima si torna in cima.
     LaunchedEffect(Unit) {
+        runCatching { gridState.scrollToItem(0) }
         var attempt = 0
-        while (attempt < 10 && !focusInside) {
+        while (attempt < 30 && !collectionsFocused) {
             withFrameNanos { }
-            runCatching { collectionsFocusRequester.requestFocus() }
+            val requested = runCatching { collectionsFocusRequester.requestFocus() }
+                .getOrDefault(false)
             withFrameNanos { }
+            if (requested || collectionsFocused) break
             attempt++
-            if (!focusInside) delay(40)
+            delay(40)
         }
     }
 
@@ -228,6 +232,7 @@ internal fun DiscoverSection(
                             }
                         )
                         .focusRequester(collectionsFocusRequester)
+                        .onFocusChanged { collectionsFocused = it.isFocused }
                         .then(
                             if (availableTypes.isNotEmpty()) {
                                 // Dal telecomando, GIÙ dalla card deve portare alle
@@ -363,29 +368,22 @@ internal fun DiscoverSection(
             }
 
             item(span = { GridItemSpan(maxLineSpan) }) {
-                Column(verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs)) {
-                    Text(
-                        text = stringResource(R.string.discover_your_catalog_title),
-                        style = MaterialTheme.typography.headlineSmall,
-                        color = NuvioTheme.colors.TextPrimary
-                    )
-                    Text(
-                        text = buildString {
-                            append(
-                                selectedCatalog?.catalogName
-                                    ?: stringResource(R.string.discover_select_catalog)
-                            )
-                            append(" · ")
-                            if (selectedGenre != null) {
-                                append(localizedGenreLabel(context, selectedGenre))
-                            } else {
-                                append(localizedContentType(context, selectedType))
-                            }
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = NuvioTheme.colors.TextSecondary
-                    )
-                }
+                Text(
+                    text = buildString {
+                        append(
+                            selectedCatalog?.catalogName
+                                ?: stringResource(R.string.discover_select_catalog)
+                        )
+                        append(" · ")
+                        if (selectedGenre != null) {
+                            append(localizedGenreLabel(context, selectedGenre))
+                        } else {
+                            append(localizedContentType(context, selectedType))
+                        }
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = NuvioTheme.colors.TextSecondary
+                )
             }
 
             when {

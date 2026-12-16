@@ -149,6 +149,19 @@ class SearchViewModel @Inject constructor(
         )
 
         /**
+         * Cataloghi "Top 10" dell'addon FlixPatrol: nascosti da Scopri in
+         * entrambe le tipologie (Film e Serie TV). Restano visibili gli altri.
+         */
+        val HIDDEN_DISCOVER_CATALOG_NAMES = setOf(
+            "top 10 netflix",
+            "top 10 disney+",
+            "top 10 apple tv+",
+            "top 10 prime video",
+            "top 10 paramount+",
+            "top 10 hbo max"
+        )
+
+        /**
          * Suggestions used to start catalog queries 100 ms before live search, so the same query
          * was fetched twice in parallel (suggestions + search) and the addon could answer the
          * real search seconds late. Keep this well above the live-search debounce: when live
@@ -1978,7 +1991,8 @@ class SearchViewModel @Inject constructor(
                     val hasUnsupportedRequired = catalog.extra.any { prop ->
                         prop.isRequired && !prop.name.equals("genre", ignoreCase = true)
                     }
-                    !hasUnsupportedRequired
+                    !hasUnsupportedRequired &&
+                        catalog.name.trim().lowercase() !in HIDDEN_DISCOVER_CATALOG_NAMES
                 }
                 .map { catalog ->
                     DiscoverCatalog(
