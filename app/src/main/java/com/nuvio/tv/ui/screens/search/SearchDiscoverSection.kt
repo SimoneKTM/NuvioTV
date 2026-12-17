@@ -52,21 +52,26 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -143,6 +148,28 @@ internal fun DiscoverSection(
     // Header della griglia: hero (0), filtro tipo (1), cataloghi (2),
     // generi (3, solo se presenti), sottotitolo catalogo (3 o 4), poi i risultati.
     val resultsStartIndex = if (availableGenres.isNotEmpty()) 5 else 4
+
+    // Frecce direzionali esplicite per le pillole: il focus search geometrico
+    // salta le righe "corte" dei FlowRow (Crunchyroll, la riga Famiglia...,
+    // la riga Film TV...) quando la pillola di partenza è spostata a destra.
+    val typeKeys = availableTypes
+    val typeFocusRequesters = remember(availableTypes) {
+        availableTypes.mapIndexed { index, type ->
+            type to if (index == 0) firstTypeFocusRequester else FocusRequester()
+        }.toMap()
+    }
+    val typeBounds = remember(availableTypes) { mutableMapOf<String, Rect>() }
+    val catalogKeys = remember(catalogsForType) { catalogsForType.map { it.key } }
+    val catalogFocusRequesters = remember(catalogsForType) {
+        catalogsForType.associate { it.key to FocusRequester() }
+    }
+    val catalogBounds = remember(catalogsForType) { mutableMapOf<String, Rect>() }
+    val genreOptions = remember(availableGenres) { listOf<String?>(null) + availableGenres }
+    val genreKeys = remember(genreOptions) { genreOptions.indices.map { it.toString() } }
+    val genreFocusRequesters = remember(genreOptions) {
+        genreOptions.indices.associate { it.toString() to FocusRequester() }
+    }
+    val genreBounds = remember(genreOptions) { mutableMapOf<String, Rect>() }
 
     // Il primo fuoco va sulla card "Raccolte Personali": è l'unico elemento
     // interattivo della riga in alto e da lì si scende su Film / Serie TV.
@@ -284,15 +311,48 @@ internal fun DiscoverSection(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         availableTypes.forEach { type ->
+                            val key = type
                             DiscoverChoiceChip(
                                 label = localizedContentType(context, type),
                                 selected = type == selectedType,
                                 onClick = { onEvent(SearchEvent.DiscoverTypeChanged(type)) },
-                                modifier = if (type == availableTypes.first()) {
-                                    Modifier.focusRequester(firstTypeFocusRequester)
-                                } else {
-                                    Modifier
-                                }
+                                modifier = Modifier
+                                    .focusRequester(typeFocusRequesters.getValue(key))
+                                    .onGloballyPositioned { typeBounds[key] = it.boundsInWindow() }
+                                    .onPreviewKeyEvent { keyEvent ->
+                                        handleChipKey(
+                                            keyEvent = keyEvent,
+                                            currentKey = key,
+                                            keys = typeKeys,
+                                            bounds = typeBounds,
+                                            requesters = typeFocusRequesters,
+                                            onUpBoundary = {
+                                                runCatching { collectionsFocusRequester.requestFocus() }
+                                                    .getOrDefault(false)
+                                            },
+                                            onDownBoundary = { rect ->
+                                                if (catalogKeys.isNotEmpty()) {
+                                                    focusChipRowEdge(
+                                                        fromRect = rect,
+                                                        keys = catalogKeys,
+                                                        bounds = catalogBounds,
+                                                        requesters = catalogFocusRequesters,
+                                                        lastRow = false
+                                                    )
+                                                } else if (genreKeys.isNotEmpty()) {
+                                                    focusChipRowEdge(
+                                                        fromRect = rect,
+                                                        keys = genreKeys,
+                                                        bounds = genreBounds,
+                                                        requesters = genreFocusRequesters,
+                                                        lastRow = false
+                                                    )
+                                                } else {
+                                                    false
+                                                }
+                                            }
+                                        )
+                                    }
                             )
                         }
                     }
@@ -325,6 +385,7 @@ internal fun DiscoverSection(
                         verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm)
                     ) {
                         catalogsForType.forEach { catalog ->
+                            val key = catalog.key
                             DiscoverCatalogChip(
                                 label = if (catalog.catalogName in duplicatedCatalogNames) {
                                     "${catalog.catalogName} · ${catalog.addonName}"
@@ -334,7 +395,45 @@ internal fun DiscoverSection(
                                 selected = catalog.key == selectedCatalogKey,
                                 onClick = {
                                     onEvent(SearchEvent.DiscoverCatalogChanged(catalog.key))
-                                }
+                                },
+                                modifier = Modifier
+                                    .focusRequester(catalogFocusRequesters.getValue(key))
+                                    .onGloballyPositioned { catalogBounds[key] = it.boundsInWindow() }
+                                    .onPreviewKeyEvent { keyEvent ->
+                                        handleChipKey(
+                                            keyEvent = keyEvent,
+                                            currentKey = key,
+                                            keys = catalogKeys,
+                                            bounds = catalogBounds,
+                                            requesters = catalogFocusRequesters,
+                                            onUpBoundary = { rect ->
+                                                if (typeKeys.isNotEmpty()) {
+                                                    focusChipRowEdge(
+                                                        fromRect = rect,
+                                                        keys = typeKeys,
+                                                        bounds = typeBounds,
+                                                        requesters = typeFocusRequesters,
+                                                        lastRow = false
+                                                    )
+                                                } else {
+                                                    false
+                                                }
+                                            },
+                                            onDownBoundary = { rect ->
+                                                if (genreKeys.isNotEmpty()) {
+                                                    focusChipRowEdge(
+                                                        fromRect = rect,
+                                                        keys = genreKeys,
+                                                        bounds = genreBounds,
+                                                        requesters = genreFocusRequesters,
+                                                        lastRow = false
+                                                    )
+                                                } else {
+                                                    false
+                                                }
+                                            }
+                                        )
+                                    }
                             )
                         }
                     }
@@ -353,18 +452,52 @@ internal fun DiscoverSection(
                             horizontalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm),
                             verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.sm)
                         ) {
-                            DiscoverChoiceChip(
-                                label = stringResource(R.string.discover_genre_all),
-                                selected = selectedGenre == null,
-                                onClick = { onEvent(SearchEvent.DiscoverGenreChanged(null)) }
-                            )
-                            availableGenres.forEach { genre ->
+                            genreOptions.forEachIndexed { index, genre ->
+                                val key = index.toString()
                                 DiscoverChoiceChip(
-                                    label = localizedGenreLabel(context, genre),
+                                    label = if (genre == null) {
+                                        stringResource(R.string.discover_genre_all)
+                                    } else {
+                                        localizedGenreLabel(context, genre)
+                                    },
                                     selected = selectedGenre == genre,
                                     onClick = {
                                         onEvent(SearchEvent.DiscoverGenreChanged(genre))
-                                    }
+                                    },
+                                    modifier = Modifier
+                                        .focusRequester(genreFocusRequesters.getValue(key))
+                                        .onGloballyPositioned { genreBounds[key] = it.boundsInWindow() }
+                                        .onPreviewKeyEvent { keyEvent ->
+                                            handleChipKey(
+                                                keyEvent = keyEvent,
+                                                currentKey = key,
+                                                keys = genreKeys,
+                                                bounds = genreBounds,
+                                                requesters = genreFocusRequesters,
+                                                onUpBoundary = { rect ->
+                                                    if (catalogKeys.isNotEmpty()) {
+                                                        focusChipRowEdge(
+                                                            fromRect = rect,
+                                                            keys = catalogKeys,
+                                                            bounds = catalogBounds,
+                                                            requesters = catalogFocusRequesters,
+                                                            lastRow = true
+                                                        )
+                                                    } else if (typeKeys.isNotEmpty()) {
+                                                        focusChipRowEdge(
+                                                            fromRect = rect,
+                                                            keys = typeKeys,
+                                                            bounds = typeBounds,
+                                                            requesters = typeFocusRequesters,
+                                                            lastRow = true
+                                                        )
+                                                    } else {
+                                                        false
+                                                    }
+                                                },
+                                                onDownBoundary = { false }
+                                            )
+                                        }
                                 )
                             }
                         }
@@ -420,6 +553,8 @@ internal fun DiscoverSection(
                         items = results,
                         key = { _, item -> "${item.apiType}:${item.id}" }
                     ) { index, item ->
+                        val gridIndex = resultsStartIndex + index
+                        var cardWindowRect by remember { mutableStateOf(Rect.Zero) }
                         GridContentCard(
                             item = item,
                             onClick = {
@@ -436,17 +571,21 @@ internal fun DiscoverSection(
                             isWatched = item.isWatchedIn(watchedMovieIds, watchedSeriesIds),
                             modifier = Modifier
                                 .width(posterCardStyle.width)
-                                .then(
-                                    if (focusPrimeRail != null) {
-                                        // Come nella griglia di Cerca: SINISTRA
-                                        // dalla prima colonna entra nel rail sulla
-                                        // lente; nelle altre colonne resta il
-                                        // normale spostamento geometrico.
-                                        Modifier.onPreviewKeyEvent { keyEvent ->
-                                            if (keyEvent.type == KeyEventType.KeyDown &&
-                                                keyEvent.key == Key.DirectionLeft
-                                            ) {
-                                                val gridIndex = resultsStartIndex + index
+                                .onGloballyPositioned { cardWindowRect = it.boundsInWindow() }
+                                .onPreviewKeyEvent { keyEvent ->
+                                    if (keyEvent.type != KeyEventType.KeyDown) {
+                                        return@onPreviewKeyEvent false
+                                    }
+                                    when (keyEvent.key) {
+                                        Key.DirectionLeft -> {
+                                            // Come nella griglia di Cerca: SINISTRA
+                                            // dalla prima colonna entra nel rail sulla
+                                            // lente; nelle altre colonne resta il
+                                            // normale spostamento geometrico.
+                                            val primeRail = focusPrimeRail
+                                            if (primeRail == null) {
+                                                false
+                                            } else {
                                                 val itemInfo = gridState.layoutInfo
                                                     .visibleItemsInfo
                                                     .firstOrNull { it.index == gridIndex }
@@ -457,19 +596,56 @@ internal fun DiscoverSection(
                                                             other.offset.x < itemInfo.offset.x
                                                     }
                                                 if (itemInfo != null && !hasLeftSibling) {
-                                                    focusPrimeRail()
+                                                    primeRail()
                                                     true
                                                 } else {
                                                     false
                                                 }
-                                            } else {
-                                                false
                                             }
                                         }
-                                    } else {
-                                        Modifier
+                                        Key.DirectionUp -> {
+                                            // Dalla prima riga di risultati SU va
+                                            // sull'ultima riga di pillole (Film TV /
+                                            // Thriller / Western, o Crunchyroll se non
+                                            // ci sono generi), senza saltarla.
+                                            val visible = gridState.layoutInfo.visibleItemsInfo
+                                            val itemInfo = visible.firstOrNull { it.index == gridIndex }
+                                            if (itemInfo == null) {
+                                                false
+                                            } else {
+                                                val columns = visible.count { other ->
+                                                    other.index >= resultsStartIndex &&
+                                                        other.offset.y == itemInfo.offset.y
+                                                }
+                                                val firstResultsRow = columns > 0 &&
+                                                    gridIndex - columns < resultsStartIndex
+                                                if (!firstResultsRow) {
+                                                    false
+                                                } else {
+                                                    val useGenres = genreKeys.isNotEmpty()
+                                                    val targetKeys =
+                                                        if (useGenres) genreKeys else catalogKeys
+                                                    val targetBounds =
+                                                        if (useGenres) genreBounds else catalogBounds
+                                                    val targetRequesters =
+                                                        if (useGenres) genreFocusRequesters else catalogFocusRequesters
+                                                    if (targetKeys.isEmpty() || cardWindowRect == Rect.Zero) {
+                                                        false
+                                                    } else {
+                                                        focusChipRowEdge(
+                                                            fromRect = cardWindowRect,
+                                                            keys = targetKeys,
+                                                            bounds = targetBounds,
+                                                            requesters = targetRequesters,
+                                                            lastRow = true
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        else -> false
                                     }
-                                )
+                                }
                         )
                     }
 
@@ -690,6 +866,149 @@ private fun CollectionsHeroCard(
     }
 }
 
+private fun KeyEvent.chipDirection(): FocusDirection? = when (key) {
+    Key.DirectionLeft -> FocusDirection.Left
+    Key.DirectionRight -> FocusDirection.Right
+    Key.DirectionUp -> FocusDirection.Up
+    Key.DirectionDown -> FocusDirection.Down
+    else -> null
+}
+
+/** Raggruppa le pillole misurate in righe visive ordinate da sinistra a destra. */
+private fun <K> chipRows(keys: List<K>, bounds: Map<K, Rect>): List<List<K>> {
+    val measured = keys.mapNotNull { key -> bounds[key]?.let { key to it } }
+    if (measured.isEmpty()) return emptyList()
+    val sorted = measured.sortedWith(compareBy({ it.second.top }, { it.second.left }))
+    val rows = mutableListOf<MutableList<K>>()
+    var rowTop = Float.NaN
+    var rowHeight = 0f
+    for ((key, rect) in sorted) {
+        if (rows.isEmpty() || kotlin.math.abs(rect.top - rowTop) > rowHeight / 2f) {
+            rows.add(mutableListOf(key))
+            rowTop = rect.top
+            rowHeight = rect.height
+        } else {
+            rows.last().add(key)
+            rowHeight = maxOf(rowHeight, rect.height)
+        }
+    }
+    return rows.map { row -> row.sortedBy { bounds[it]?.left ?: Float.MAX_VALUE } }
+}
+
+private fun <K> nearestKeyInRow(row: List<K>, from: Rect, bounds: Map<K, Rect>): K? {
+    val targetX = from.center.x
+    return row.minByOrNull { key ->
+        kotlin.math.abs((bounds[key]?.center?.x ?: targetX) - targetX)
+    }
+}
+
+private fun <K> requestChipFocus(key: K?, requesters: Map<K, FocusRequester>): Boolean {
+    if (key == null) return false
+    val requester = requesters[key] ?: return false
+    return runCatching { requester.requestFocus() }.getOrDefault(false)
+}
+
+/**
+ * Sposta il focus di una pillola nella direzione indicata restando nel gruppo
+ * (tipo, cataloghi o generi). Su/giù scelgono la riga immediatamente adiacente
+ * (anche se "corta", come Crunchyroll o Film TV/Thriller/Western) e la pillola
+ * più vicina in orizzontale; destra/sinistra scorrono in ordine di lettura.
+ */
+private fun <K> moveChipFocus(
+    currentKey: K,
+    direction: FocusDirection,
+    keys: List<K>,
+    bounds: Map<K, Rect>,
+    requesters: Map<K, FocusRequester>
+): Boolean {
+    val rows = chipRows(keys, bounds)
+    val rowIndex = rows.indexOfFirst { it.contains(currentKey) }
+    if (rowIndex < 0) return false
+    val row = rows[rowIndex]
+    val columnIndex = row.indexOf(currentKey)
+    val currentRect = bounds[currentKey] ?: return false
+    val target = when (direction) {
+        FocusDirection.Left -> when {
+            columnIndex > 0 -> row[columnIndex - 1]
+            rowIndex > 0 -> rows[rowIndex - 1].last()
+            else -> null
+        }
+        FocusDirection.Right -> when {
+            columnIndex < row.lastIndex -> row[columnIndex + 1]
+            rowIndex < rows.lastIndex -> rows[rowIndex + 1].first()
+            else -> null
+        }
+        FocusDirection.Up -> if (rowIndex > 0) {
+            nearestKeyInRow(rows[rowIndex - 1], currentRect, bounds)
+        } else {
+            null
+        }
+        FocusDirection.Down -> if (rowIndex < rows.lastIndex) {
+            nearestKeyInRow(rows[rowIndex + 1], currentRect, bounds)
+        } else {
+            null
+        }
+        else -> null
+    }
+    return requestChipFocus(target, requesters)
+}
+
+private fun <K> focusChipRowEdge(
+    fromRect: Rect,
+    keys: List<K>,
+    bounds: Map<K, Rect>,
+    requesters: Map<K, FocusRequester>,
+    lastRow: Boolean
+): Boolean {
+    val rows = chipRows(keys, bounds)
+    val row = if (lastRow) rows.lastOrNull() else rows.firstOrNull()
+    val target = row?.let { nearestKeyInRow(it, fromRect, bounds) }
+    return requestChipFocus(target, requesters)
+}
+
+private fun <K> isLastChipInReadingOrder(
+    key: K,
+    keys: List<K>,
+    bounds: Map<K, Rect>
+): Boolean = chipRows(keys, bounds).lastOrNull()?.lastOrNull() == key
+
+/**
+ * Gestisce le frecce su una pillola. Ai bordi del gruppo chiama i callback
+ * (es. giù dall'ultima riga di cataloghi passa alla prima riga di generi).
+ * SINISTRA sulla prima pillola in assoluto non viene consumata, così il focus
+ * search può entrare nel rail; DESTRA sull'ultima viene consumata per evitare
+ * salti imprevedibili.
+ */
+private fun <K> handleChipKey(
+    keyEvent: KeyEvent,
+    currentKey: K,
+    keys: List<K>,
+    bounds: Map<K, Rect>,
+    requesters: Map<K, FocusRequester>,
+    onUpBoundary: (Rect) -> Boolean,
+    onDownBoundary: (Rect) -> Boolean
+): Boolean {
+    if (keyEvent.type != KeyEventType.KeyDown) return false
+    val direction = keyEvent.chipDirection() ?: return false
+    val rect = bounds[currentKey] ?: return false
+    return when (direction) {
+        FocusDirection.Left -> moveChipFocus(currentKey, direction, keys, bounds, requesters)
+        FocusDirection.Right -> {
+            moveChipFocus(currentKey, direction, keys, bounds, requesters) ||
+                isLastChipInReadingOrder(currentKey, keys, bounds)
+        }
+        FocusDirection.Up -> {
+            moveChipFocus(currentKey, direction, keys, bounds, requesters) ||
+                onUpBoundary(rect)
+        }
+        FocusDirection.Down -> {
+            moveChipFocus(currentKey, direction, keys, bounds, requesters) ||
+                onDownBoundary(rect)
+        }
+        else -> false
+    }
+}
+
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
 private fun DiscoverChoiceChip(
@@ -708,11 +1027,11 @@ private fun DiscoverChoiceChip(
             modifier = modifier.onFocusChanged { focused = it.isFocused },
             colors = FilterChipDefaults.colors(
                 containerColor = NuvioTheme.colors.BackgroundCard,
-                focusedContainerColor = NuvioTheme.colors.Secondary,
+                focusedContainerColor = NuvioTheme.colors.BackgroundCard,
                 selectedContainerColor = NuvioTheme.colors.Secondary,
                 focusedSelectedContainerColor = NuvioTheme.colors.Secondary,
                 contentColor = NuvioTheme.colors.TextSecondary,
-                focusedContentColor = NuvioTheme.colors.OnSecondary,
+                focusedContentColor = NuvioTheme.colors.TextPrimary,
                 selectedContentColor = NuvioTheme.colors.OnSecondary,
                 focusedSelectedContentColor = NuvioTheme.colors.OnSecondary
             ),
@@ -721,18 +1040,12 @@ private fun DiscoverChoiceChip(
                     border = BorderStroke(NuvioTheme.spacing.hairline, NuvioTheme.colors.Border),
                     shape = chipShape
                 ),
-                focusedBorder = Border(
-                    border = BorderStroke(NuvioTheme.spacing.xxs, NuvioTheme.colors.FocusRing),
-                    shape = chipShape
-                ),
+                focusedBorder = Border.None,
                 selectedBorder = Border(
                     border = BorderStroke(NuvioTheme.spacing.hairline, NuvioTheme.colors.Secondary),
                     shape = chipShape
                 ),
-                focusedSelectedBorder = Border(
-                    border = BorderStroke(NuvioTheme.spacing.xxs, NuvioTheme.colors.FocusRing),
-                    shape = chipShape
-                )
+                focusedSelectedBorder = Border.None
             ),
             shape = FilterChipDefaults.shape(shape = chipShape)
         ) {
@@ -782,11 +1095,11 @@ private fun DiscoverCatalogChip(
                 .onFocusChanged { focused = it.isFocused },
             colors = FilterChipDefaults.colors(
                 containerColor = NuvioTheme.colors.BackgroundCard,
-                focusedContainerColor = NuvioTheme.colors.Secondary,
+                focusedContainerColor = NuvioTheme.colors.BackgroundCard,
                 selectedContainerColor = NuvioTheme.colors.Secondary,
                 focusedSelectedContainerColor = NuvioTheme.colors.Secondary,
                 contentColor = NuvioTheme.colors.TextPrimary,
-                focusedContentColor = NuvioTheme.colors.OnSecondary,
+                focusedContentColor = NuvioTheme.colors.TextPrimary,
                 selectedContentColor = NuvioTheme.colors.OnSecondary,
                 focusedSelectedContentColor = NuvioTheme.colors.OnSecondary
             ),
@@ -795,18 +1108,12 @@ private fun DiscoverCatalogChip(
                     border = BorderStroke(NuvioTheme.spacing.hairline, NuvioTheme.colors.Border),
                     shape = chipShape
                 ),
-                focusedBorder = Border(
-                    border = BorderStroke(NuvioTheme.spacing.xxs, NuvioTheme.colors.FocusRing),
-                    shape = chipShape
-                ),
+                focusedBorder = Border.None,
                 selectedBorder = Border(
                     border = BorderStroke(NuvioTheme.spacing.hairline, NuvioTheme.colors.Secondary),
                     shape = chipShape
                 ),
-                focusedSelectedBorder = Border(
-                    border = BorderStroke(NuvioTheme.spacing.xxs, NuvioTheme.colors.FocusRing),
-                    shape = chipShape
-                )
+                focusedSelectedBorder = Border.None
             ),
             shape = FilterChipDefaults.shape(shape = chipShape)
         ) {
@@ -862,8 +1169,8 @@ private fun DiscoverChipFocusRing(
             }
             .drawBehind {
                 if (!focused) return@drawBehind
-                val stroke = 2.5.dp.toPx()
-                val gap = 2.dp.toPx()
+                val stroke = 3.dp.toPx()
+                val gap = 3.dp.toPx()
                 val inset = gap + stroke / 2f
                 drawRoundRect(
                     color = ringColor,
