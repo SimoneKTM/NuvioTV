@@ -525,6 +525,108 @@ class SearchResultsRankingTest {
         assertTrue(titles.isEmpty())
     }
 
+    @Test
+    fun `ted keeps its saga in primary while teddy and ted lasso fall to textual group`() {
+        val intent = intent(
+            query = "ted",
+            primary = listOf(
+                intentTitle("Ted", votes = 13_739, year = 2012, type = ContentType.MOVIE),
+                intentTitle("Ted 2", votes = 8_337, year = 2015, type = ContentType.MOVIE),
+                intentTitle("ted", votes = 800, year = 2024)
+            )
+        )
+        val ted = preview(id = "ted-2012", name = "Ted", year = 2012, type = ContentType.MOVIE)
+        val ted2 = preview(id = "ted-2", name = "Ted 2", year = 2015, type = ContentType.MOVIE)
+        val series = preview(id = "ted-2024", name = "ted", year = 2024)
+        val teddy = preview(id = "teddy", name = "Teddy", year = 2024)
+        val lasso = preview(id = "lasso", name = "Ted Lasso", year = 2020)
+
+        assertEquals(SEARCH_GROUP_PRIMARY, intent.groupOf(ted))
+        assertEquals(SEARCH_GROUP_PRIMARY, intent.groupOf(ted2))
+        assertEquals(SEARCH_GROUP_PRIMARY, intent.groupOf(series))
+        // Prefix hits are good textual matches (D), not titles the user means.
+        assertEquals(SEARCH_GROUP_TEXT, intent.groupOf(teddy))
+        assertEquals(SEARCH_GROUP_TEXT, intent.groupOf(lasso))
+
+        val ordered = orderSearchResults(
+            SearchSortMode.POPULARITY,
+            listOf(teddy, lasso, series, ted2, ted),
+            "ted",
+            intent
+        ).map { it.id }
+        assertEquals(listOf("ted-2012", "ted-2", "ted-2024"), ordered.take(3))
+        assertEquals(setOf("teddy", "lasso"), ordered.drop(3).toSet())
+    }
+
+    @Test
+    fun `same cast or director group ranks between franchise and textual matches`() {
+        val intent = intent(
+            query = "ted",
+            primary = listOf(
+                intentTitle("Ted", votes = 13_739, year = 2012, type = ContentType.MOVIE)
+            ),
+            sameCastOrCrew = listOf(
+                intentTitle(
+                    "A Million Ways to Die in the West",
+                    votes = 3_121,
+                    year = 2014,
+                    type = ContentType.MOVIE
+                )
+            )
+        )
+        val ted = preview(id = "ted", name = "Ted", year = 2012, type = ContentType.MOVIE)
+        val castWork = preview(
+            id = "million",
+            name = "A Million Ways to Die in the West",
+            year = 2014,
+            type = ContentType.MOVIE
+        )
+        val teddy = preview(id = "teddy", name = "Teddy", year = 2024)
+        val weak = preview(id = "office", name = "The Office", year = 2005)
+
+        assertEquals(SEARCH_GROUP_PRIMARY, intent.groupOf(ted))
+        // Same cast/creator even though the title has nothing to do with "ted".
+        assertEquals(SEARCH_GROUP_CAST_CREW, intent.groupOf(castWork))
+        assertEquals(SEARCH_GROUP_TEXT, intent.groupOf(teddy))
+        assertEquals(SEARCH_GROUP_WEAK, intent.groupOf(weak))
+
+        val ordered = orderSearchResults(
+            SearchSortMode.POPULARITY,
+            listOf(weak, teddy, castWork, ted),
+            "ted",
+            intent
+        ).map { it.id }
+        assertEquals(listOf("ted", "million", "teddy", "office"), ordered)
+    }
+
+    @Test
+    fun `fallback includes same cast or crew titles`() {
+        val intent = intent(
+            query = "ted",
+            primary = listOf(intentTitle("Ted", year = 2012, type = ContentType.MOVIE)),
+            related = listOf(intentTitle("Ted 2", year = 2015, type = ContentType.MOVIE)),
+            sameCastOrCrew = listOf(
+                intentTitle(
+                    "A Million Ways to Die in the West",
+                    year = 2014,
+                    type = ContentType.MOVIE
+                )
+            ),
+            isDirectLookup = true
+        )
+
+        val titles = intent.fallbackTitles(
+            expansionKeys = emptySet(),
+            maxTitles = 4,
+            isPresent = { false }
+        )
+
+        assertEquals(
+            listOf("Ted", "Ted 2", "A Million Ways to Die in the West"),
+            titles.map { it.displayTitle }
+        )
+    }
+
     private fun intentCandidate(
         id: Int,
         mediaType: String,
@@ -546,6 +648,7 @@ class SearchResultsRankingTest {
         query: String,
         primary: List<SearchIntentTitle> = emptyList(),
         related: List<SearchIntentTitle> = emptyList(),
+        sameCastOrCrew: List<SearchIntentTitle> = emptyList(),
         fameByTitle: Map<String, Int> = emptyMap(),
         typoAnchorTitle: String? = null,
         isDirectLookup: Boolean = false
@@ -553,6 +656,7 @@ class SearchResultsRankingTest {
         query = query,
         primary = primary,
         related = related,
+        sameCastOrCrew = sameCastOrCrew,
         expansionQueries = emptyList(),
         fameByTitle = fameByTitle,
         typoAnchorTitle = typoAnchorTitle,

@@ -7,7 +7,7 @@ import com.nuvio.tv.domain.model.MetaPreview
 /** Intent bands used by the popularity sort. Lower = earlier. */
 internal const val SEARCH_GROUP_PRIMARY = 0
 internal const val SEARCH_GROUP_RELATED = 1
-internal const val SEARCH_GROUP_RECOMMENDED = 2
+internal const val SEARCH_GROUP_CAST_CREW = 2
 internal const val SEARCH_GROUP_TEXT = 3
 internal const val SEARCH_GROUP_WEAK = 4
 
@@ -81,8 +81,9 @@ internal data class SearchIntentRank(
  *    then votes (e.g. "Berlino e i gioielli di Parigi", "Berlino e la Dama…");
  *  - [related] (B): same universe/franchise even without the typed word, ordered
  *    by fame (e.g. "La casa di carta" for "berlino");
- *  - [expansionQueries]: additional addon queries that make B results arrive;
- *  - [fameByTitle]: TMDB vote counts by normalized title, used to rank C/D by
+ *  - [sameCastOrCrew] (C): other works sharing the anchor's cast or director;
+ *  - [expansionQueries]: additional addon queries that make B/C results arrive;
+ *  - [fameByTitle]: TMDB vote counts by normalized title, used to rank D/E by
  *    real fame instead of the addon's missing vote count.
  */
 @Immutable
@@ -90,6 +91,8 @@ data class SearchIntent(
     val query: String,
     val primary: List<SearchIntentTitle> = emptyList(),
     val related: List<SearchIntentTitle> = emptyList(),
+    /** Group C: other titles with the same top-billed cast or director/creator. */
+    val sameCastOrCrew: List<SearchIntentTitle> = emptyList(),
     /** Similar titles for the explicit Inspiration mode; each is still resolved against add-ons. */
     val inspiration: List<SearchIntentTitle> = emptyList(),
     val expansionQueries: List<String> = emptyList(),
@@ -142,7 +145,7 @@ data class SearchIntent(
             ?.takeIf { it.isNotEmpty() }
             ?: return false
         // The resolved saga is always kept, whatever the user typed.
-        if (groupOf(item) <= SEARCH_GROUP_RELATED) return false
+        if (groupOf(item) <= SEARCH_GROUP_CAST_CREW) return false
         val titleKey = searchNormalizeTitle(item.name)
         return titleKey != anchorKey && !titleKey.startsWith("$anchorKey ")
     }
@@ -159,7 +162,7 @@ data class SearchIntent(
         isPresent: (SearchIntentTitle) -> Boolean
     ): List<SearchIntentTitle> {
         if (!isDirectLookup || !isResolved || maxTitles <= 0) return emptyList()
-        return (primary + related)
+        return (primary + related + sameCastOrCrew)
             .distinctBy { "${it.displayNormalized}|${it.year}|${it.type}" }
             .filterNot { it.displayNormalized in expansionKeys }
             .filterNot(isPresent)
@@ -174,14 +177,14 @@ data class SearchIntent(
                 SEARCH_GROUP_PRIMARY
             related.any { it.matchesNormalized(normalized, item, strict = false, itemYears = years) } ->
                 SEARCH_GROUP_RELATED
-            inspiration.any { it.matchesNormalized(normalized, item, strict = false, itemYears = years) } ->
-                SEARCH_GROUP_RECOMMENDED
+            sameCastOrCrew.any { it.matchesNormalized(normalized, item, strict = true, itemYears = years) } ->
+                SEARCH_GROUP_CAST_CREW
             searchMatchQuality(query, item.name) <= 3 -> SEARCH_GROUP_TEXT
             else -> SEARCH_GROUP_WEAK
         }
     }
 
-    /** Position inside A/B (the resolver already sorted them); 0 for C/D. */
+    /** Position inside A/B/C (the resolver already sorted them); 0 for D/E. */
     fun intentOrderOf(item: MetaPreview): Int {
         val normalized = searchNormalizeTitle(item.name)
         val years = searchReleaseYears(item)
@@ -197,8 +200,8 @@ data class SearchIntent(
         related.forEachIndexed { index, entry ->
             if (entry.matchesNormalized(normalized, item, strict = false, itemYears = years)) return index
         }
-        inspiration.forEachIndexed { index, entry ->
-            if (entry.matchesNormalized(normalized, item, strict = false, itemYears = years)) return index
+        sameCastOrCrew.forEachIndexed { index, entry ->
+            if (entry.matchesNormalized(normalized, item, strict = true, itemYears = years)) return index
         }
         return 0
     }
@@ -224,8 +227,8 @@ data class SearchIntent(
                 SEARCH_GROUP_PRIMARY
             related.any { it.matchesNormalized(normalized, item, strict = false, itemYears = years) } ->
                 SEARCH_GROUP_RELATED
-            inspiration.any { it.matchesNormalized(normalized, item, strict = false, itemYears = years) } ->
-                SEARCH_GROUP_RECOMMENDED
+            sameCastOrCrew.any { it.matchesNormalized(normalized, item, strict = true, itemYears = years) } ->
+                SEARCH_GROUP_CAST_CREW
             searchMatchQuality(query, item.name) <= 3 -> SEARCH_GROUP_TEXT
             else -> SEARCH_GROUP_WEAK
         }
@@ -236,8 +239,8 @@ data class SearchIntent(
                 primary.indexOfFirst { it.matchesNormalized(normalized, item, strictPrimaryMatching, years) }
             related.any { it.matchesNormalized(normalized, item, strict = false, itemYears = years) } ->
                 related.indexOfFirst { it.matchesNormalized(normalized, item, strict = false, itemYears = years) }
-            inspiration.any { it.matchesNormalized(normalized, item, strict = false, itemYears = years) } ->
-                inspiration.indexOfFirst { it.matchesNormalized(normalized, item, strict = false, itemYears = years) }
+            sameCastOrCrew.any { it.matchesNormalized(normalized, item, strict = true, itemYears = years) } ->
+                sameCastOrCrew.indexOfFirst { it.matchesNormalized(normalized, item, strict = true, itemYears = years) }
             else -> 0
         }
         return SearchIntentRank(

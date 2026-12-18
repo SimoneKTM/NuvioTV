@@ -108,9 +108,10 @@ internal fun searchReleaseYears(item: MetaPreview): Set<Int> {
 
 /**
  * Intent ladder for a resolved query, lower = earlier: the titles the user
- * means (A), the same universe/franchise (B), other textual matches (C) and
- * weak matches (D). The old hardcoded "berlino" ladder is gone: the groups now
- * come from [SearchIntent], resolved through TMDB for any query.
+ * means (A), the same universe/franchise (B), other works by the same cast or
+ * director (C), other good textual matches (D) and weak matches (E). The old
+ * hardcoded "berlino" ladder is gone: the groups now come from [SearchIntent],
+ * resolved through TMDB for any query.
  */
 private val SEASON_NUMBER_REGEX = Regex(
     """\s(?:season|stagione|series|s|volume|vol|part(?:e)?)\s*[-]?\s*(\d{1,3})(?:\s*[(\[]?(?:19|20)\d{2}[)\]]?)?\s*$""",
@@ -397,11 +398,11 @@ internal fun searchReleaseStamp(item: MetaPreview): Long? {
  * Popularity proxy for the POPULARITY sort:
  *
  *  1. When an intent was resolved, its groups come first: A (the titles the
- *     user means), B (same universe/franchise, even without the typed word),
- *     C (other strong textual matches), D (weak matches). Inside A/B the
+ *     user means), B (same universe/franchise), C (same cast or director),
+ *     D (other good textual matches), E (weak matches). Inside A/B/C the
  *     resolver's order decides, so a famous franchise can outrank an obscure
  *     namesake without any hardcoded title.
- *  2. Inside C/D: match quality first (exact → prefix → word prefix → contains
+ *  2. Inside D/E: match quality first (exact → prefix → word prefix → contains
  *     → all tokens → no match), then real fame (TMDB votes when known).
  *  3. Without an intent (TMDB unavailable) the previous textual ranking still
  *     applies: match quality, then votes, then rating.

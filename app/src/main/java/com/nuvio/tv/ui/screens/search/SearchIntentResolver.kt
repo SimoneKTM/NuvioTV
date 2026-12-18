@@ -26,8 +26,6 @@ private val TMDB_API_KEY = BuildConfig.TMDB_API_KEY
 
 private const val MIN_INTENT_QUERY_LENGTH = 3
 private const val MIN_ANCHOR_VOTES = 25
-private const val MIN_PRIMARY_VOTES = 25
-private const val MAX_PRIMARY_VOTES = 400
 private const val MAX_PRIMARY_TITLES = 6
 private const val MAX_INSPIRATION_TITLES = 8
 private const val MAX_RELATED_TITLES = 3
@@ -38,11 +36,19 @@ private const val MAX_RECOMMENDED_RELATED = 3
 private const val MAX_RECOMMENDED_SCAN = 10
 private const val MAX_MOVIE_RELATED_CANDIDATES = 6
 private const val MIN_MOVIE_KEYWORD_SPIN_OFF_VOTES = 50
+/** Group C "same cast or director": only the billed leads and the director/creator. */
+private const val MAX_CAST_CREW_CAST = 3
+private const val MAX_CAST_CREW_DIRECTORS = 2
+private const val MAX_CAST_CREW_TITLES = 6
+private const val MAX_CAST_CREW_EXPANSION_QUERIES = 2
+private const val MIN_CAST_CREW_VOTES = 50
+private const val CAST_CREW_CAST_WEIGHT = 1
+private const val CAST_CREW_CREATOR_WEIGHT = 2
 private const val MAX_ANCHOR_CAST = 15
 private const val TMDB_GENRE_DOCUMENTARY = 99
 private const val MAX_EXPANSION_QUERIES = 4
-/** Exact lookups already get sequels from the base query: keep their fan-out small. */
-private const val MAX_EXACT_EXPANSION_QUERIES = 2
+/** Exact lookups already get sequels from the base query; cast/crew titles need room too. */
+private const val MAX_EXACT_EXPANSION_QUERIES = 4
 private const val MAX_PERSON_TITLES = 6
 private const val MAX_PERSON_CAST_NAMES = 4
 private const val MAX_ALT_TITLE_LOOKUPS = 3
@@ -54,6 +60,8 @@ private const val LOCAL_MOOD_TIMEOUT_MS = 9_000L
 
 private val DIRECTOR_JOBS = setOf("director", "creator", "writer", "screenplay", "story")
 private val PERSON_EXCLUDED_GENRES = setOf(10763, 10764, 10767)
+private val CAST_CREW_EXCLUDED_GENRES = PERSON_EXCLUDED_GENRES + TMDB_GENRE_DOCUMENTARY
+private val CAST_CREW_DIRECTOR_JOBS = setOf("director", "creator")
 private val SEQUEL_SUFFIX_REGEX = Regex(
     """(?:part|chapter|capitolo)?\s*(?:\d{1,3}|i{1,3}|iv|v|vi{0,3}|ix|x{1,3})""",
     RegexOption.IGNORE_CASE
@@ -646,12 +654,10 @@ class SearchIntentResolver @Inject constructor(
             )
         }
 
-        // Group A: main titles the query points at. The threshold follows the
-        // anchor's fame so obscure namesakes cannot ride along with a famous show.
-        val primaryThreshold = maxOf(
-            MIN_PRIMARY_VOTES,
-            minOf(anchor.votes / 10, MAX_PRIMARY_VOTES)
-        )
+        // Group A: the anchor and its own title branch (same name/direct numbered
+        // sequels). Prefix hits like "Teddy" or "Ted Lasso" are good textual
+        // matches, not titles the user means, so they fall to group D.
+        val anchorTitleKey = searchNormalizeTitle(anchor.title)
         val primaryPool = LinkedHashMap<String, IntentCandidate>()
         candidates.forEach { primaryPool[it.key] = it }
         // A recovered typo anchor is not in the literal search payload: add it so
@@ -667,8 +673,14 @@ class SearchIntentResolver @Inject constructor(
 
         val primaryCandidates = orderPrimarySaga(
             candidates = primaryPool.values
-                .filter { it.quality <= 1 || it.key == anchor.key }
-                .filter { it.votes >= primaryThreshold || it.key == anchor.key }
+                .filter { candidate ->
+                    if (candidate.key == anchor.key) return@filter true
+                    val titleKey = searchNormalizeTitle(candidate.title)
+                    candidate.quality == 0 ||
+                        (anchorTitleKey.isNotEmpty() &&
+                            (titleKey == anchorTitleKey ||
+                                searchIsSameTitleBranch(titleKey, anchorTitleKey)))
+                }
                 .sortedWith(
                     compareBy<IntentCandidate> { if (it.key == anchor.key) 0 else 1 }
                         .thenBy { it.quality }
@@ -693,7 +705,20 @@ class SearchIntentResolver @Inject constructor(
             excluded = excluded,
             allowSameFranchiseSearch = typoAnchor != null
         )
-        val expansionQueries = expansionQueries(query, anchor, related, language)
+        // Group C: other works by the anchor's top-billed cast or its director.
+        val sameCastOrCrew = sameCastOrCrewTitles(
+            anchor = anchor,
+            excludedTitles = (primary + related + inspiration)
+                .mapTo(HashSet()) { it.displayNormalized },
+            language = language
+        )
+        val expansionQueries = expansionQueries(
+            query = query,
+            anchor = anchor,
+            related = related,
+            sameCastOrCrew = sameCastOrCrew,
+            language = language
+        )
 
         val fame = HashMap<String, Int>()
         fun register(title: String?, votes: Int, alias: Boolean = false) {
@@ -725,6 +750,7 @@ class SearchIntentResolver @Inject constructor(
             query = query,
             primary = primary,
             related = related,
+            sameCastOrCrew = sameCastOrCrew,
             inspiration = inspiration,
             expansionQueries = expansionQueries,
             fameByTitle = fame,
@@ -1045,6 +1071,119 @@ class SearchIntentResolver @Inject constructor(
             language = language,
             excluded = excluded
         )
+    }
+
+    /**
+     * Group C: other works sharing the anchor's top-billed cast or its director
+     * (creator for TV). Each person's combined credits are scanned once; a work
+     * is ranked by how many of those people it involves, then by fame.
+     */
+    private suspend fun sameCastOrCrewTitles(
+        anchor: IntentCandidate,
+        excludedTitles: Set<String>,
+        language: String
+    ): List<SearchIntentTitle> {
+        val people = LinkedHashMap<Int, Int>()
+        fun addPerson(id: Int?, weight: Int) {
+            if (id == null || id <= 0) return
+            people[id] = (people[id] ?: 0) + weight
+        }
+        if (anchor.mediaType == "tv") {
+            val credits = safeCall {
+                tmdbApi.getTvCredits(anchor.tmdbId, TMDB_API_KEY, language).body()
+            }
+            credits?.cast.orEmpty().take(MAX_CAST_CREW_CAST).forEach { member ->
+                addPerson(member.id, CAST_CREW_CAST_WEIGHT)
+            }
+            val details = safeCall {
+                tmdbApi.getTvDetails(anchor.tmdbId, TMDB_API_KEY, language).body()
+            }
+            details?.createdBy.orEmpty()
+                .mapNotNull { it.id }
+                .distinct()
+                .take(MAX_CAST_CREW_DIRECTORS)
+                .forEach { addPerson(it, CAST_CREW_CREATOR_WEIGHT) }
+            credits?.crew.orEmpty()
+                .filter { it.job?.trim()?.equals("Director", ignoreCase = true) == true }
+                .mapNotNull { it.id }
+                .distinct()
+                .take(MAX_CAST_CREW_DIRECTORS)
+                .forEach { addPerson(it, CAST_CREW_CREATOR_WEIGHT) }
+        } else {
+            val credits = safeCall {
+                tmdbApi.getMovieCredits(anchor.tmdbId, TMDB_API_KEY, language).body()
+            }
+            credits?.cast.orEmpty().take(MAX_CAST_CREW_CAST).forEach { member ->
+                addPerson(member.id, CAST_CREW_CAST_WEIGHT)
+            }
+            credits?.crew.orEmpty()
+                .filter { it.job?.trim()?.equals("Director", ignoreCase = true) == true }
+                .mapNotNull { it.id }
+                .distinct()
+                .take(MAX_CAST_CREW_DIRECTORS)
+                .forEach { addPerson(it, CAST_CREW_CREATOR_WEIGHT) }
+        }
+        if (people.isEmpty()) return emptyList()
+
+        val creditsByPerson = coroutineScope {
+            people.entries.map { (personId, weight) ->
+                async {
+                    weight to safeCall {
+                        tmdbApi.getPersonCombinedCredits(personId, TMDB_API_KEY, language).body()
+                    }
+                }
+            }.awaitAll()
+        }
+        val anchorKey = "${anchor.mediaType}:${anchor.tmdbId}"
+        val works = HashMap<String, CastCrewWork>()
+        creditsByPerson.forEach { (weight, credits) ->
+            // One person counts once per title even when listed in both cast and crew.
+            val personWorks = HashMap<String, CastCrewWork>()
+            credits?.cast.orEmpty().forEach { credit ->
+                credit.toCastCrewWork(anchorKey, excludedTitles)?.let { work ->
+                    personWorks.putIfAbsent("${work.mediaType}:${work.id}", work)
+                }
+            }
+            credits?.crew.orEmpty()
+                .filter { credit ->
+                    credit.job?.trim()?.lowercase(Locale.ROOT) in CAST_CREW_DIRECTOR_JOBS
+                }
+                .forEach { credit ->
+                    credit.toCastCrewWork(anchorKey, excludedTitles)?.let { work ->
+                        personWorks.putIfAbsent("${work.mediaType}:${work.id}", work)
+                    }
+                }
+            personWorks.forEach { (key, work) ->
+                val current = works[key]
+                if (current == null) {
+                    works[key] = work.copy(sharedWeight = weight)
+                } else {
+                    current.sharedWeight += weight
+                }
+            }
+        }
+
+        return works.values
+            .sortedWith(
+                compareByDescending<CastCrewWork> { it.sharedWeight }
+                    .thenByDescending { it.votes }
+                    .thenBy { it.title.lowercase(Locale.ROOT) }
+            )
+            .take(MAX_CAST_CREW_TITLES)
+            .map { work ->
+                val displayNormalized = searchNormalizeTitle(work.title)
+                SearchIntentTitle(
+                    displayTitle = work.title,
+                    displayNormalized = displayNormalized,
+                    aliases = listOfNotNull(work.originalTitle)
+                        .map(::searchNormalizeTitle)
+                        .filter { it.isNotEmpty() && it != displayNormalized },
+                    year = work.year,
+                    type = if (work.mediaType == "tv") ContentType.SERIES else ContentType.MOVIE,
+                    fame = work.votes,
+                    expansionQuery = work.title
+                )
+            }
     }
 
     /**
@@ -1387,14 +1526,14 @@ class SearchIntentResolver @Inject constructor(
     }
 
     /**
-     * Extra addon queries: franchise titles first, and the localized original
-     * title/aliases only when no franchise was found (e.g. a show whose spin-off
-     * is not shipped by TMDB under the same company).
+     * Extra addon queries: franchise titles first, then group C cast/crew
+     * titles, and the localized original title/aliases only when slots remain.
      */
     private suspend fun expansionQueries(
         query: String,
         anchor: IntentCandidate,
         related: List<SearchIntentTitle>,
+        sameCastOrCrew: List<SearchIntentTitle>,
         language: String
     ): List<String> {
         val queries = linkedSetOf<String>()
@@ -1408,6 +1547,9 @@ class SearchIntentResolver @Inject constructor(
         }
         val limit = if (typoRecovered) MAX_EXPANSION_QUERIES else MAX_EXACT_EXPANSION_QUERIES
         related.forEach { entry ->
+            entry.expansionQuery?.let { queries.add(it) }
+        }
+        sameCastOrCrew.take(MAX_CAST_CREW_EXPANSION_QUERIES).forEach { entry ->
             entry.expansionQuery?.let { queries.add(it) }
         }
         if (queries.size < limit) {
@@ -1649,6 +1791,76 @@ private fun TmdbCollectionPart.toIntentTitle(): SearchIntentTitle {
         type = ContentType.MOVIE,
         fame = voteCount ?: 0,
         expansionQuery = title.takeIf { it.isNotBlank() }
+    )
+}
+
+/** Group C candidate: one work of the anchor's cast or director/creator. */
+private data class CastCrewWork(
+    val mediaType: String,
+    val id: Int,
+    val title: String,
+    val originalTitle: String?,
+    val year: Int?,
+    val votes: Int,
+    var sharedWeight: Int = 0
+)
+
+private fun TmdbPersonCreditCast.toCastCrewWork(
+    anchorKey: String,
+    excludedTitles: Set<String>
+): CastCrewWork? = buildCastCrewWork(
+    mediaType = mediaType,
+    id = id,
+    rawTitle = if (mediaType == "tv") name ?: originalName else title ?: originalTitle,
+    originalTitle = if (mediaType == "tv") originalName else originalTitle,
+    date = if (mediaType == "tv") firstAirDate else releaseDate,
+    votes = voteCount,
+    genres = genreIds,
+    anchorKey = anchorKey,
+    excludedTitles = excludedTitles
+)
+
+private fun TmdbPersonCreditCrew.toCastCrewWork(
+    anchorKey: String,
+    excludedTitles: Set<String>
+): CastCrewWork? = buildCastCrewWork(
+    mediaType = mediaType,
+    id = id,
+    rawTitle = if (mediaType == "tv") name ?: originalName else title ?: originalTitle,
+    originalTitle = if (mediaType == "tv") originalName else originalTitle,
+    date = if (mediaType == "tv") firstAirDate else releaseDate,
+    votes = voteCount,
+    genres = genreIds,
+    anchorKey = anchorKey,
+    excludedTitles = excludedTitles
+)
+
+private fun buildCastCrewWork(
+    mediaType: String?,
+    id: Int,
+    rawTitle: String?,
+    originalTitle: String?,
+    date: String?,
+    votes: Int?,
+    genres: List<Int>?,
+    anchorKey: String,
+    excludedTitles: Set<String>
+): CastCrewWork? {
+    if (mediaType != "movie" && mediaType != "tv") return null
+    if ("$mediaType:$id" == anchorKey) return null
+    val cleanTitle = rawTitle?.trim().orEmpty()
+    if (cleanTitle.isEmpty()) return null
+    if (searchNormalizeTitle(cleanTitle) in excludedTitles) return null
+    val voteCount = votes ?: 0
+    if (voteCount < MIN_CAST_CREW_VOTES) return null
+    if (genres.orEmpty().any { it in CAST_CREW_EXCLUDED_GENRES }) return null
+    return CastCrewWork(
+        mediaType = mediaType,
+        id = id,
+        title = cleanTitle,
+        originalTitle = originalTitle,
+        year = date?.take(4)?.toIntOrNull(),
+        votes = voteCount
     )
 }
 

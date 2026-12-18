@@ -124,6 +124,13 @@ class SearchViewModel @Inject constructor(
     private var lastCompletedRequestKey: String? = null
     private var hasRenderedFirstCatalog = false
     private var pendingCatalogResponses = 0
+    /**
+     * La griglia resta sullo shimmer finché TMDB non ha risolto l'intento:
+     * i primi risultati pubblicati sono già nell'ordine giusto (Ted prima di
+     * Teddy), senza mostrare l'ordine testuale per poi riordinarlo.
+     */
+    private var catalogRowsGateOpen = true
+    private var searchIntentGate: CompletableDeferred<Unit>? = null
     private var hideUnreleasedContent = false
     private var searchIncludeExtraTab = true
     private var searchIncludeAnimeTab = true
@@ -229,6 +236,8 @@ class SearchViewModel @Inject constructor(
         const val MOOD_RESULT_LIMIT = 60
         const val MAX_MOOD_ADDON_CANDIDATES = 6
         const val MAX_NORMAL_RECOMMENDATION_QUERIES = 2
+        /** Attesa massima del gate intento prima di risolvere i candidati semantici. */
+        const val MOOD_INTENT_GATE_TIMEOUT_MS = 8_000L
     }
 
     init {
@@ -1053,6 +1062,14 @@ class SearchViewModel @Inject constructor(
         // load semantic cards into a grid that is showing a concrete title.
         if (isCurrentDirectLookup(query)) return
         val searchGenerationForQuery = searchGeneration
+        // During the intent pause no semantic card may slip into the catalog
+        // rows: wait for the same gate the results grid waits for, then re-check
+        // whether the query is a concrete title.
+        searchIntentGate?.let { gate ->
+            withTimeoutOrNull(MOOD_INTENT_GATE_TIMEOUT_MS) { gate.await() }
+        }
+        if (searchGeneration != searchGenerationForQuery) return
+        if (isCurrentDirectLookup(query)) return
         // Mood and standard search start together. The mood service can fail
         // before performSearch has finished loading the enabled addon list, so
         // don't silently discard the fallback while installedAddons is empty.
@@ -1202,6 +1219,24 @@ class SearchViewModel @Inject constructor(
         pendingCatalogResponses = 0
     }
 
+    /**
+     * Rilascia la griglia dopo che TMDB ha risolto l'intento: le card già
+     * arrivate dagli addon vengono pubblicate in blocco, già ordinate.
+     */
+    private fun openCatalogRowsGate() {
+        if (catalogRowsGateOpen) return
+        catalogRowsGateOpen = true
+        searchIntentGate?.complete(Unit)
+        searchIntentGate = null
+        updateCatalogRowsNow()
+        val hasRealResults = catalogsMap.values.any { row ->
+            row.items.any { !it.isSearchPlaceholder() }
+        }
+        if ((pendingCatalogResponses <= 0 || hasRealResults) && _uiState.value.isSearching) {
+            _uiState.update { it.copy(isSearching = false) }
+        }
+    }
+
     private fun cancelSearchRun() {
         searchGeneration++
         searchRunJob?.cancel()
@@ -1209,6 +1244,9 @@ class SearchViewModel @Inject constructor(
         activeSearchJobs.forEach { it.cancel() }
         activeSearchJobs = emptyList()
         activeSearchQuery = null
+        catalogRowsGateOpen = true
+        searchIntentGate?.complete(Unit)
+        searchIntentGate = null
     }
 
     /**
@@ -1239,7 +1277,11 @@ class SearchViewModel @Inject constructor(
             it.copy(
                 submittedQuery = submittedSearchQuery(query),
                 query = rawQuery,
-                suggestions = emptyList()
+                suggestions = emptyList(),
+                // Show the skeleton the moment the query is submitted: reading
+                // the enabled addons can span a frame, and in that gap a search
+                // without rows flashed "Nessun risultato" before starting.
+                isSearching = query.length >= MIN_SEARCH_QUERY_LENGTH
             )
         }
 
@@ -1298,7 +1340,11 @@ class SearchViewModel @Inject constructor(
             val alreadySatisfied = requestKey == lastRequestKey &&
                 (requestKey == lastCompletedRequestKey || activeSearchJobs.any { it.isActive }) &&
                 uiState.value.error == null
-            if (alreadySatisfied) return@launch
+            if (alreadySatisfied) {
+                // The synchronous submit above already raised isSearching.
+                _uiState.update { it.copy(isSearching = false) }
+                return@launch
+            }
             lastRequestKey = requestKey
             android.util.Log.d(
                 "SearchVM",
@@ -1389,15 +1435,10 @@ class SearchViewModel @Inject constructor(
                     extraArgs = emptyMap()
                 )
             }
-            // Only shimmer when there is nothing real to look at. If the previous query's results
-            // are still up, they stay until this query's results replace them, so refining a search
-            // is a single swap rather than results -> shimmer -> results on every letter.
-            _uiState.update { state ->
-                val showingRealRows = state.catalogRows.any { row ->
-                    row.items.firstOrNull()?.id?.startsWith("__placeholder_") != true
-                }
-                if (showingRealRows) state else state.copy(catalogRows = placeholderRows)
-            }
+            // Pause: skeleton until the TMDB intent has ranked the results. Old
+            // rows for a previous query must not stay visible and get re-ranked
+            // with the new text (that is how "Teddy" used to precede "Ted").
+            _uiState.update { it.copy(catalogRows = placeholderRows) }
 
             val baseSuccessKeys = ConcurrentHashMap.newKeySet<String>()
             // Expansions and the post-base fallback share the same budget: two
@@ -1406,6 +1447,9 @@ class SearchViewModel @Inject constructor(
             val extraQuerySemaphore = Semaphore(permits = 2)
             val intentDeferred = CompletableDeferred<SearchIntent?>()
             val expansionKeysDeferred = CompletableDeferred<Set<String>>()
+            val intentGate = CompletableDeferred<Unit>()
+            searchIntentGate = intentGate
+            catalogRowsGateOpen = false
             val baseJobsByKey = searchTargets.associate { (addon, catalog) ->
                 val key = catalogKey(
                     addonId = addon.id,
@@ -1423,21 +1467,27 @@ class SearchViewModel @Inject constructor(
             pendingCatalogResponses = jobs.size
             activeSearchJobs = jobs
 
-            // Resolve what the query means in parallel with the textual search:
-            // the grid shows the base hits immediately, then re-ranks them and
-            // merges the franchise queries as soon as TMDB answers.
+            // Resolve what the query means in parallel with the textual search,
+            // but hold the grid on its shimmer until the intent is ready: the
+            // first results shown are already ordered (Ted before Teddy), never
+            // the raw textual order replaced a moment later.
             launch {
                 val intent = searchIntentResolver.resolve(query)
+                if (!isCurrentSearch(generation, query)) {
+                    intentDeferred.complete(intent)
+                    expansionKeysDeferred.complete(emptySet())
+                    return@launch
+                }
+                if (intent != null) {
+                    _uiState.update { it.copy(searchIntent = intent) }
+                }
+                intentGate.complete(Unit)
                 intentDeferred.complete(intent)
                 if (intent == null) {
                     expansionKeysDeferred.complete(emptySet())
+                    openCatalogRowsGate()
                     return@launch
                 }
-                if (!isCurrentSearch(generation, query)) {
-                    expansionKeysDeferred.complete(emptySet())
-                    return@launch
-                }
-                _uiState.update { it.copy(searchIntent = intent) }
                 val baseKey = searchNormalizeTitle(query)
                 fun coveredByBase(rawTitle: String): Boolean {
                     val titleKey = searchNormalizeTitle(rawTitle)
@@ -1472,12 +1522,14 @@ class SearchViewModel @Inject constructor(
                 expansionKeysDeferred.complete(
                     expansions.mapTo(HashSet()) { searchNormalizeTitle(it.first) }
                 )
+                openCatalogRowsGate()
                 if (expansions.isEmpty()) return@launch
                 android.util.Log.d(
                     "SearchVM",
                     "intent query='$query' " +
                         "primary=${intent.primary.map { it.displayTitle }} " +
                         "related=${intent.related.map { it.displayTitle }} " +
+                        "castCrew=${intent.sameCastOrCrew.map { it.displayTitle }} " +
                     "expansions=${expansions.map { it.first }}"
                 )
                 // Don't fan every related title out to every catalog at once: that
@@ -1526,8 +1578,11 @@ class SearchViewModel @Inject constructor(
                 ) {
                     // Stop the skeleton as soon as the base pass is done. The
                     // recovery pass below may still add rows, but the catalogs
-                    // that answered are already visible.
-                    _uiState.update { it.copy(isSearching = false) }
+                    // that answered are already visible. While the intent gate
+                    // is closed the shimmer stays until openCatalogRowsGate().
+                    if (catalogRowsGateOpen) {
+                        _uiState.update { it.copy(isSearching = false) }
+                    }
                     android.util.Log.d(
                         "SearchVM",
                         "search base finished query='$query' catalogsOk=${catalogsMap.size} " +
@@ -1741,8 +1796,9 @@ class SearchViewModel @Inject constructor(
                                 _uiState.update { it.copy(error = null) }
                             }
                             // First real hits are enough for the grid: stop blocking the skeleton
-                            // while slower catalogs are still in flight.
-                            if (result.data.items.isNotEmpty() && uiState.value.isSearching) {
+                            // while slower catalogs are still in flight. While the intent gate is
+                            // closed the shimmer stays until the ranked rows are published.
+                            if (catalogRowsGateOpen && result.data.items.isNotEmpty() && uiState.value.isSearching) {
                                 _uiState.update { it.copy(isSearching = false) }
                             }
                             scheduleCatalogRowsUpdate()
@@ -1917,6 +1973,7 @@ class SearchViewModel @Inject constructor(
     }
 
     private fun scheduleCatalogRowsUpdate() {
+        if (!catalogRowsGateOpen) return
         catalogRowsUpdateJob?.cancel()
         catalogRowsUpdateJob = viewModelScope.launch {
             if (!hasRenderedFirstCatalog && catalogsMap.isNotEmpty()) {
