@@ -11,7 +11,6 @@ import com.nuvio.tv.ui.theme.NuvioTheme
 import com.nuvio.tv.ui.util.localizedContentType
 import com.nuvio.tv.ui.util.localizedGenreLabel
 
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -51,19 +50,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
@@ -1017,60 +1010,59 @@ private fun DiscoverChoiceChip(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var focused by remember { mutableStateOf(false) }
     val chipShape = RoundedCornerShape(NuvioTheme.radii.full)
 
-    DiscoverChipFocusRing(focused = focused) {
-        FilterChip(
-            selected = selected,
-            onClick = onClick,
-            modifier = modifier.onFocusChanged { focused = it.isFocused },
-            colors = FilterChipDefaults.colors(
-                containerColor = NuvioTheme.colors.BackgroundCard,
-                focusedContainerColor = NuvioTheme.colors.BackgroundCard,
-                selectedContainerColor = NuvioTheme.colors.Secondary,
-                focusedSelectedContainerColor = NuvioTheme.colors.Secondary,
-                contentColor = NuvioTheme.colors.TextSecondary,
-                focusedContentColor = NuvioTheme.colors.TextPrimary,
-                selectedContentColor = NuvioTheme.colors.OnSecondary,
-                focusedSelectedContentColor = NuvioTheme.colors.OnSecondary
+    FilterChip(
+        selected = selected,
+        onClick = onClick,
+        modifier = modifier,
+        colors = FilterChipDefaults.colors(
+            containerColor = NuvioTheme.colors.BackgroundCard,
+            focusedContainerColor = NuvioTheme.colors.BackgroundCard,
+            selectedContainerColor = NuvioTheme.colors.Secondary,
+            focusedSelectedContainerColor = NuvioTheme.colors.SecondaryVariant,
+            contentColor = NuvioTheme.colors.TextSecondary,
+            focusedContentColor = NuvioTheme.colors.TextPrimary,
+            selectedContentColor = NuvioTheme.colors.OnSecondary,
+            focusedSelectedContentColor = NuvioTheme.colors.OnSecondary
+        ),
+        border = FilterChipDefaults.border(
+            border = Border(
+                border = BorderStroke(NuvioTheme.spacing.hairline, NuvioTheme.colors.Border),
+                shape = chipShape
             ),
-            border = FilterChipDefaults.border(
-                border = Border(
-                    border = BorderStroke(NuvioTheme.spacing.hairline, NuvioTheme.colors.Border),
-                    shape = chipShape
-                ),
-                focusedBorder = Border.None,
-                selectedBorder = Border(
-                    border = BorderStroke(NuvioTheme.spacing.hairline, NuvioTheme.colors.Secondary),
-                    shape = chipShape
-                ),
-                focusedSelectedBorder = Border.None
+            focusedBorder = Border(
+                border = BorderStroke(NuvioTheme.spacing.xxs, NuvioTheme.colors.FocusRing),
+                shape = chipShape
             ),
-            shape = FilterChipDefaults.shape(shape = chipShape)
+            selectedBorder = Border(
+                border = BorderStroke(NuvioTheme.spacing.hairline, NuvioTheme.colors.Secondary),
+                shape = chipShape
+            ),
+            focusedSelectedBorder = Border(
+                border = BorderStroke(NuvioTheme.spacing.xxs, NuvioTheme.colors.FocusRing),
+                shape = chipShape
+            )
+        ),
+        shape = FilterChipDefaults.shape(shape = chipShape)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                if (selected) {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = null,
-                        tint = if (focused || selected) {
-                            NuvioTheme.colors.OnSecondary
-                        } else {
-                            NuvioTheme.colors.TextSecondary
-                        },
-                        modifier = Modifier.size(14.dp)
-                    )
-                }
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.labelLarge,
-                    maxLines = 1
+            if (selected) {
+                Icon(
+                    imageVector = Icons.Default.Check,
+                    contentDescription = null,
+                    tint = NuvioTheme.colors.OnSecondary,
+                    modifier = Modifier.size(14.dp)
                 )
             }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 1
+            )
         }
     }
 }
@@ -1083,106 +1075,61 @@ private fun DiscoverCatalogChip(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var focused by remember { mutableStateOf(false) }
     val chipShape = RoundedCornerShape(NuvioTheme.radii.full)
 
-    DiscoverChipFocusRing(focused = focused) {
-        FilterChip(
-            selected = selected,
-            onClick = onClick,
-            modifier = modifier
-                .widthIn(max = 360.dp)
-                .onFocusChanged { focused = it.isFocused },
-            colors = FilterChipDefaults.colors(
-                containerColor = NuvioTheme.colors.BackgroundCard,
-                focusedContainerColor = NuvioTheme.colors.BackgroundCard,
-                selectedContainerColor = NuvioTheme.colors.Secondary,
-                focusedSelectedContainerColor = NuvioTheme.colors.Secondary,
-                contentColor = NuvioTheme.colors.TextPrimary,
-                focusedContentColor = NuvioTheme.colors.TextPrimary,
-                selectedContentColor = NuvioTheme.colors.OnSecondary,
-                focusedSelectedContentColor = NuvioTheme.colors.OnSecondary
+    FilterChip(
+        selected = selected,
+        onClick = onClick,
+        modifier = modifier.widthIn(max = 360.dp),
+        colors = FilterChipDefaults.colors(
+            containerColor = NuvioTheme.colors.BackgroundCard,
+            focusedContainerColor = NuvioTheme.colors.BackgroundCard,
+            selectedContainerColor = NuvioTheme.colors.Secondary,
+            focusedSelectedContainerColor = NuvioTheme.colors.SecondaryVariant,
+            contentColor = NuvioTheme.colors.TextPrimary,
+            focusedContentColor = NuvioTheme.colors.TextPrimary,
+            selectedContentColor = NuvioTheme.colors.OnSecondary,
+            focusedSelectedContentColor = NuvioTheme.colors.OnSecondary
+        ),
+        border = FilterChipDefaults.border(
+            border = Border(
+                border = BorderStroke(NuvioTheme.spacing.hairline, NuvioTheme.colors.Border),
+                shape = chipShape
             ),
-            border = FilterChipDefaults.border(
-                border = Border(
-                    border = BorderStroke(NuvioTheme.spacing.hairline, NuvioTheme.colors.Border),
-                    shape = chipShape
-                ),
-                focusedBorder = Border.None,
-                selectedBorder = Border(
-                    border = BorderStroke(NuvioTheme.spacing.hairline, NuvioTheme.colors.Secondary),
-                    shape = chipShape
-                ),
-                focusedSelectedBorder = Border.None
+            focusedBorder = Border(
+                border = BorderStroke(NuvioTheme.spacing.xxs, NuvioTheme.colors.FocusRing),
+                shape = chipShape
             ),
-            shape = FilterChipDefaults.shape(shape = chipShape)
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                if (selected) {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = null,
-                        tint = if (focused || selected) {
-                            NuvioTheme.colors.OnSecondary
-                        } else {
-                            NuvioTheme.colors.TextSecondary
-                        },
-                        modifier = Modifier.size(14.dp)
-                    )
-                }
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.labelLarge,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        }
-    }
-}
-
-/**
- * Anello di focus esterno alle pillole (tipo, cataloghi, generi): il bordo
- * interno da solo non si distingue quando la pillola è già selezionata e ha
- * lo stesso riempimento accent (es. tema White: bianco su bianco).
- * L'anello bianco resta staccato dal riempimento da uno spiraglio scuro,
- * così il focus è visibile sia su selezionati sia su non selezionati.
- */
-@Composable
-private fun DiscoverChipFocusRing(
-    focused: Boolean,
-    content: @Composable () -> Unit
-) {
-    val ringColor = NuvioTheme.colors.FocusRing
-    val scale by animateFloatAsState(
-        targetValue = if (focused) 1.06f else 1f,
-        label = "discoverChipFocusScale"
-    )
-    Box(
-        modifier = Modifier
-            .graphicsLayer {
-                scaleX = scale
-                scaleY = scale
-            }
-            .drawBehind {
-                if (!focused) return@drawBehind
-                val stroke = 3.dp.toPx()
-                val gap = 3.dp.toPx()
-                val inset = gap + stroke / 2f
-                drawRoundRect(
-                    color = ringColor,
-                    topLeft = Offset(-inset, -inset),
-                    size = Size(size.width + inset * 2f, size.height + inset * 2f),
-                    cornerRadius = CornerRadius(size.height / 2f + inset),
-                    style = Stroke(width = stroke)
-                )
-            },
-        contentAlignment = Alignment.Center
+            selectedBorder = Border(
+                border = BorderStroke(NuvioTheme.spacing.hairline, NuvioTheme.colors.Secondary),
+                shape = chipShape
+            ),
+            focusedSelectedBorder = Border(
+                border = BorderStroke(NuvioTheme.spacing.xxs, NuvioTheme.colors.FocusRing),
+                shape = chipShape
+            )
+        ),
+        shape = FilterChipDefaults.shape(shape = chipShape)
     ) {
-        content()
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            if (selected) {
+                Icon(
+                    imageVector = Icons.Default.Check,
+                    contentDescription = null,
+                    tint = NuvioTheme.colors.OnSecondary,
+                    modifier = Modifier.size(14.dp)
+                )
+            }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }
 
