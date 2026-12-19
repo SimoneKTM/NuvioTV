@@ -29,6 +29,7 @@ private const val MIN_ANCHOR_VOTES = 25
 private const val MAX_PRIMARY_TITLES = 6
 private const val MAX_INSPIRATION_TITLES = 8
 private const val MAX_RELATED_TITLES = 3
+private const val MAX_SAME_SAGA_CANDIDATES = 6
 private const val MAX_RELATED_CANDIDATES = 8
 private const val MAX_RELATED_COMPANIES = 4
 private const val MAX_RECOMMENDED_RELATED = 3
@@ -714,6 +715,17 @@ class SearchIntentResolver @Inject constructor(
                 .mapTo(HashSet()) { it.displayNormalized },
             language = language
         )
+        // Group D tie-break: direct continuations of the anchor title confirmed by
+        // strong TMDB metadata (same network/company/collection/original title).
+        // They stay in D but lead the other textual matches.
+        val sameSaga = sameSagaTitles(
+            anchor = anchor,
+            candidates = candidates,
+            excludedKeys = (primaryCandidates + anchor).mapTo(HashSet()) { it.key },
+            excludedTitles = (primary + related + sameCastOrCrew)
+                .mapTo(HashSet()) { it.displayNormalized },
+            language = language
+        )
         val expansionQueries = expansionQueries(
             query = query,
             anchor = anchor,
@@ -753,6 +765,7 @@ class SearchIntentResolver @Inject constructor(
             primary = primary,
             related = related,
             sameCastOrCrew = sameCastOrCrew,
+            sameSaga = sameSaga,
             inspiration = inspiration,
             expansionQueries = expansionQueries,
             fameByTitle = fame,
@@ -965,6 +978,85 @@ class SearchIntentResolver @Inject constructor(
         }.orEmpty()
         android.util.Log.w("SearchIntentResolver", "inspiration discover results=${results.size} query='$query'")
         return results
+    }
+
+    /**
+     * Group D tie-break: direct continuations of the anchor title with a
+     * subtitle ("La casa di carta: Corea", "La casa di carta - Il fenomeno")
+     * and a strong TMDB proof (same network/company/collection/original title).
+     * Text shape alone is not enough: "Wanted - Vivo o morto" has the same
+     * shape but a different studio, so it stays where fame puts it.
+     */
+    private suspend fun sameSagaTitles(
+        anchor: IntentCandidate,
+        candidates: List<IntentCandidate>,
+        excludedKeys: Set<String>,
+        excludedTitles: Set<String>,
+        language: String
+    ): List<SearchIntentTitle> {
+        val anchorTitle = anchor.title
+        val anchorOriginal = anchor.originalTitle.orEmpty()
+        // A partial query ("la casa di") may not return every direct
+        // continuation ("La casa di carta: Il fenomeno"): ask TMDB for the
+        // resolved title itself to complete the set.
+        val exactTitleCandidates = safeCall {
+            tmdbApi.searchMulti(TMDB_API_KEY, anchorTitle, language).body()?.results
+        }.orEmpty().mapNotNull { it.toCandidate(anchorTitle) }
+        val continuations = (candidates + exactTitleCandidates)
+            .asSequence()
+            .filter { it.key != anchor.key && it.key !in excludedKeys }
+            .filter { searchNormalizeTitle(it.title) !in excludedTitles }
+            .filter { candidate ->
+                searchIsTitleContinuation(anchorTitle, candidate.title) ||
+                    (anchorOriginal.isNotBlank() &&
+                        searchIsTitleContinuation(anchorOriginal, candidate.originalTitle.orEmpty()))
+            }
+            .distinctBy { it.key }
+            .sortedByDescending { it.votes }
+            .take(MAX_SAME_SAGA_CANDIDATES)
+            .toList()
+        if (continuations.isEmpty()) return emptyList()
+        val (anchorMetadata, candidateMetadata) = coroutineScope {
+            val anchorJob = async { sagaMetadata(anchor, language) }
+            val candidateJobs = continuations.map { candidate ->
+                async { sagaMetadata(candidate, language) }
+            }
+            anchorJob.await() to candidateJobs.awaitAll()
+        }
+        if (anchorMetadata == null) return emptyList()
+        val confirmed = continuations.zip(candidateMetadata).mapNotNull { (candidate, metadata) ->
+            if (metadata != null && hasConfirmedSagaProof(anchorMetadata, metadata)) {
+                candidate.toIntentTitle(expansionQuery = candidate.title)
+            } else {
+                null
+            }
+        }
+        return confirmed
+            .distinctBy { it.displayNormalized }
+            .sortedWith(
+                compareByDescending<SearchIntentTitle> { it.fame }
+                    .thenBy { it.displayTitle.lowercase(Locale.ROOT) }
+            )
+    }
+
+    private suspend fun sagaMetadata(
+        candidate: IntentCandidate,
+        language: String
+    ): SagaMetadata? {
+        val details = safeCall {
+            when (candidate.mediaType) {
+                "tv" -> tmdbApi.getTvDetails(candidate.tmdbId, TMDB_API_KEY, language).body()
+                else -> tmdbApi.getMovieDetails(candidate.tmdbId, TMDB_API_KEY, language).body()
+            }
+        } ?: return null
+        return SagaMetadata(
+            networkIds = details.networks.orEmpty().mapNotNull { it.id }.toSet(),
+            companyIds = details.productionCompanies.orEmpty().mapNotNull { it.id }.toSet(),
+            collectionId = details.belongsToCollection?.id,
+            originalTitleKey = searchNormalizeTitle(
+                details.originalName ?: details.originalTitle.orEmpty()
+            )
+        )
     }
 
     private suspend fun resolveRelated(
@@ -1625,6 +1717,45 @@ private data class PersonCandidate(
     val popularity: Double,
     val quality: Int
 )
+
+private val SAGA_SPACE_REGEX = Regex("""\s+""")
+private val TITLE_CONTINUATION_REGEX = Regex("""^(?:\s*:\s*|\s+[-–—]\s+)\S""")
+
+/** Strong TMDB facts used to confirm a same-saga continuation in group D. */
+internal data class SagaMetadata(
+    val networkIds: Set<Int> = emptySet(),
+    val companyIds: Set<Int> = emptySet(),
+    val collectionId: Int? = null,
+    val originalTitleKey: String = ""
+)
+
+/**
+ * True only with factual proof: same network (TV), same production company,
+ * same collection or exact original title. Genre/type alone is intentionally
+ * excluded: "Wanted: Dead or Alive" is an action/crime movie like "Wanted"
+ * but shares none of these.
+ */
+internal fun hasConfirmedSagaProof(anchor: SagaMetadata, candidate: SagaMetadata): Boolean {
+    if (candidate.networkIds.any { it in anchor.networkIds }) return true
+    if (candidate.companyIds.any { it in anchor.companyIds }) return true
+    if (anchor.collectionId != null && anchor.collectionId == candidate.collectionId) return true
+    return anchor.originalTitleKey.isNotEmpty() &&
+        anchor.originalTitleKey == candidate.originalTitleKey
+}
+
+/**
+ * True only when [candidateTitle] is the full [anchorTitle] followed by a real
+ * subtitle separator (":" or a spaced dash). A mere shared prefix is not
+ * enough: "La casa di carta" does not match "La casa di Jack", "House" does
+ * not match "House of Cards" and "Ant" does not match "Ant-Man".
+ */
+internal fun searchIsTitleContinuation(anchorTitle: String, candidateTitle: String): Boolean {
+    val anchor = anchorTitle.trim().replace(SAGA_SPACE_REGEX, " ")
+    val candidate = candidateTitle.trim().replace(SAGA_SPACE_REGEX, " ")
+    if (anchor.isEmpty() || candidate.length <= anchor.length) return false
+    if (!candidate.startsWith(anchor, ignoreCase = true)) return false
+    return TITLE_CONTINUATION_REGEX.containsMatchIn(candidate.substring(anchor.length))
+}
 
 /**
  * True for a title itself and its direct numbered sequels, using normalized

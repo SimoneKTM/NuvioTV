@@ -14,12 +14,7 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.expandHorizontally
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
@@ -82,7 +77,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -142,7 +136,6 @@ import androidx.tv.material3.FilterChip
 import androidx.tv.material3.FilterChipDefaults
 import androidx.tv.material3.Text
 import com.nuvio.tv.LocalSidebarExpanded
-import com.nuvio.tv.LocalFocusPrimeRail
 import com.nuvio.tv.LocalContentFocusRequester
 import com.nuvio.tv.R
 import com.nuvio.tv.data.remote.mood.MoodFilters
@@ -165,7 +158,6 @@ import com.nuvio.tv.ui.util.dpadRepeatThrottle
 import com.nuvio.tv.ui.util.recompositionHighlighter
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -237,10 +229,7 @@ fun SearchScreen(
     // MainActivity transfers focus to this requester when entering Search.
     // A screen-local requester left the global request with nowhere to land.
     val discoverFocusRequester = LocalContentFocusRequester.current
-    val focusPrimeRail = LocalFocusPrimeRail.current
     val recentFirstItemFocusRequester = remember { FocusRequester() }
-    var isSearchFieldFocused by remember { mutableStateOf(false) }
-    var isRecentSearchSectionFocused by remember { mutableStateOf(false) }
     var focusResults by remember { mutableStateOf(false) }
     var pendingFocusMoveToResultsQuery by remember { mutableStateOf<String?>(null) }
     var pendingFocusMoveSawSearching by remember { mutableStateOf(false) }
@@ -408,61 +397,34 @@ fun SearchScreen(
     var lastFocusedGridItemIndex by remember { mutableIntStateOf(-1) }
     val keyboardFirstKeyFocusRequester = remember { FocusRequester() }
     val resultsFirstItemFocusRequester = remember { FocusRequester() }
-    var isKeyboardFocusActive by remember { mutableStateOf(false) }
     val keyboardSpaceKeyFocusRequester = remember { FocusRequester() }
     // The merged grid always uses relevance/popularity order: the old sort menu was
     // removed to keep the top bar minimal (only Discover + field + clear).
     val sortMode = SearchSortMode.POPULARITY
 
-    // The left input panel (search bar + virtual keyboard + recents) collapses while focus is
-    // on the results grid, giving the posters the full width (4 -> 6 columns transition).
+    // Pannello sinistro (barra + tastiera + recenti): resta aperto mentre il
+    // focus è nell'area di input; appena il focus entra nella griglia collassa
+    // subito, senza animazioni di larghezza. Così la griglia passa tra 5 e 6
+    // colonne in un colpo solo e nessuna card cambia colonna sotto il focus.
+    // All'ingresso normale è già attivo; tornando dal dettaglio con un
+    // risultato salvato parte chiuso, così il ripristino avviene già a 6 colonne.
     val focusManager = LocalFocusManager.current
-    // Pannello sinistro (barra + tastiera + recenti) già attivo all'ingresso:
-    // la colonna sinistra resta piena anche quando il focus è su "Scopri".
-    // Il focus iniziale non è toccato qui — lo garantisce l'override ON_RESUME
-    // in MainActivity, quindi la tastiera è solo visibilità, non ruba il focus.
-    var inputAreaActive by remember { mutableStateOf(true) }
-    var pendingKeyboardFocus by remember { mutableStateOf(false) }
-    var inputAreaHideJob by remember { mutableStateOf<Job?>(null) }
-    // Focus can bounce for a frame while the grid re-lays out (4 <-> 6 columns
-    // when the panel collapses). Hiding the panel immediately made the keyboard
-    // blink away and back on every result update, so only collapse once the
-    // input area has really been idle; showing it is always immediate.
-    val showInputArea: () -> Unit = {
-        inputAreaHideJob?.cancel()
-        inputAreaHideJob = null
-        inputAreaActive = true
-    }
-    val scheduleInputAreaHide: (Long) -> Unit = { hideDelayMs ->
-        inputAreaHideJob?.cancel()
-        inputAreaHideJob = coroutineScope.launch {
-            delay(hideDelayMs)
-            if (
-                !pendingKeyboardFocus &&
-                !isSearchFieldFocused &&
-                !isKeyboardFocusActive &&
-                !isRecentSearchSectionFocused
-            ) {
-                inputAreaActive = false
-            }
-        }
-    }
-    LaunchedEffect(inputAreaActive, pendingKeyboardFocus) {
-        if (inputAreaActive && pendingKeyboardFocus) {
-            delay(50)
-            val focused = runCatching { keyboardFirstKeyFocusRequester.requestFocus() }.getOrDefault(false)
-            if (!focused) {
-                focusManager.moveFocus(FocusDirection.Down)
-                scheduleInputAreaHide(120L)
-            }
-            pendingKeyboardFocus = false
-        }
+    var inputAreaActive by remember { mutableStateOf(!viewModel.hasSavedSearchFocus) }
+    val showInputArea: () -> Unit = { inputAreaActive = true }
+    val hideInputArea: () -> Unit = { inputAreaActive = false }
+
+    // Ingresso deterministico nella griglia (campo GIÙ, tastiera/recenti
+    // DESTRA o ultima riga GIÙ, INVIO): il pannello si chiude prima che il
+    // focus parta, e il focus va sempre alla prima card (indice 0), che resta
+    // in riga 1 colonna 1 sia a 5 sia a 6 colonne.
+    val moveFocusToResults: () -> Unit = {
+        hideInputArea()
+        focusResults = true
     }
 
-    // Moves focus from the top input row down into the virtual keyboard, falling back to
-    // native traversal if the explicit request fails (e.g. key not composed yet). Also used
-    // by the search field's click handler, so it first brings the collapsed keyboard panel
-    // back (inputAreaActive = true) before requesting focus on its first key.
+    // Porta il focus nell'area di input (tastiera virtuale) e lo posa sul
+    // primo tasto; usato da SINISTRA sulla prima colonna dei risultati,
+    // GIÙ da "Scopri" e dal click sul campo.
     val requestKeyboardFocus: () -> Unit = {
         showInputArea()
         coroutineScope.launch {
@@ -663,11 +625,6 @@ fun SearchScreen(
             }
         }
     }
-    val activeResultsFocusRequester = if (displayResults.isNotEmpty()) {
-        resultsFirstItemFocusRequester
-    } else {
-        null
-    }
     val canMoveToResults = displayResults.isNotEmpty() &&
         (trimmedSubmittedQuery.length >= MIN_SEARCH_QUERY_LENGTH || uiState.moodHasSearched)
 
@@ -741,7 +698,7 @@ fun SearchScreen(
 
         // Use explicit first-item focus for deterministic landing on row 1 / column 1.
         delay(80)
-        focusResults = true
+        moveFocusToResults()
         pendingFocusMoveToResultsQuery = null
         pendingFocusMoveSawSearching = false
         pendingFocusMoveHadExistingSearchRows = false
@@ -871,7 +828,6 @@ fun SearchScreen(
                 voiceFocusRequester = if (isVoiceSearchAvailable) voiceFocusRequester else null,
                 searchFocusRequester = searchFocusRequester,
                 onSearchFieldFocusChanged = { focused ->
-                    isSearchFieldFocused = focused
                     if (focused) showInputArea()
                 },
                 onQueryChanged = handleQueryChanged,
@@ -885,7 +841,7 @@ fun SearchScreen(
                 voiceRmsLevel = voiceRmsLevel,
                 onVoiceSearch = launchVoiceSearch,
                 discoverFocusRequester = discoverFocusRequester,
-                onMoveToResults = { focusResults = true },
+                onMoveToResults = moveFocusToResults,
                 onMoveToKeyboard = requestKeyboardFocus,
                 onOpenDiscover = onOpenDiscover,
                 showDiscoverButton = uiState.discoverLocation == DiscoverLocation.IN_SEARCH,
@@ -898,13 +854,10 @@ fun SearchScreen(
                 .weight(1f)
                 .fillMaxWidth()
         ) {
-        // Left: WuPlay-style virtual keyboard panel, always laid out even when it is collapsed
-        // so the field keeps a stable home for focus restoration.
-        AnimatedVisibility(
-            visible = inputAreaActive,
-            enter = expandHorizontally(expandFrom = Alignment.Start) + fadeIn(),
-            exit = shrinkHorizontally(shrinkTowards = Alignment.Start) + fadeOut()
-        ) {
+        // Left: WuPlay-style virtual keyboard panel. Collassa senza animazione
+        // di larghezza: il passaggio 5 <-> 6 colonne è istantaneo e il focus
+        // non viene traslato da un reflow intermedio.
+        if (inputAreaActive) {
             Column(
                 modifier = Modifier
                     // Pannello compatto come prima: la larghezza include già lo
@@ -931,16 +884,12 @@ fun SearchScreen(
                     onBackspace = { handleQueryChanged(uiState.query.dropLast(1)) },
                     onEnter = {
                         submitCurrentQuery(uiState.query.trim())
-                        focusResults = true
+                        moveFocusToResults()
                     },
                     firstKeyFocusRequester = keyboardFirstKeyFocusRequester,
                     searchFieldFocusRequester = searchFocusRequester,
-                    // Only bind the right-arrow target while the grid is actually composed:
-                    // an unattached FocusRequester fails the move silently (or worse).
-                    resultsFocusRequester = activeResultsFocusRequester,
                     spaceKeyFocusRequester = keyboardSpaceKeyFocusRequester,
                     onFocusChanged = { focused ->
-                        isKeyboardFocusActive = focused
                         if (focused) showInputArea()
                     },
                     onMoveToRecents = if (panelRecentSearches.isNotEmpty()) {
@@ -948,8 +897,8 @@ fun SearchScreen(
                     } else {
                         null
                     },
-                    onMoveToResults = if (activeResultsFocusRequester != null) {
-                        { focusResults = true }
+                    onMoveToResults = if (displayResults.isNotEmpty()) {
+                        moveFocusToResults
                     } else {
                         null
                     }
@@ -992,15 +941,18 @@ fun SearchScreen(
                                 recentSearches = panelRecentSearches,
                                 onSearchSelected = submitRecentSearch,
                                 onSectionFocusChanged = { focused ->
-                                    isRecentSearchSectionFocused = focused
                                     if (focused) showInputArea()
                                 },
                                 onItemFocused = { recentFocusIndex = it },
                                 firstItemFocusRequester = recentFirstItemFocusRequester,
-                                resultsFocusRequester = activeResultsFocusRequester,
+                                onMoveToResults = if (displayResults.isNotEmpty()) {
+                                    moveFocusToResults
+                                } else {
+                                    null
+                                },
                                 onSubmit = {
                                     submitCurrentQuery(uiState.query.trim())
-                                    focusResults = true
+                                    moveFocusToResults()
                                 }
                             )
                             Spacer(modifier = Modifier.height(NuvioTheme.spacing.xxl))
@@ -1088,7 +1040,6 @@ fun SearchScreen(
                                     item.apiType.equals("tv", ignoreCase = true)
                                 if (isSeries) item.id in watchedSeriesIds else item.id in watchedMovieIds
                             },
-                            entryFocusRequester = resultsFirstItemFocusRequester,
                             restorerFocusedIndex = if (restoringSearchFocus.value) viewModel.savedFocusItemIndex else -1,
                             focusedItemIndex = when {
                                 restoringSearchFocus.value -> viewModel.savedFocusItemIndex
@@ -1108,10 +1059,10 @@ fun SearchScreen(
                                 // pending auto-focus so it doesn't steal focus later.
                                 pendingFocusMoveToResultsQuery = null
                                 lastFocusedGridItemIndex = itemIndex
-                                // The keyboard slides away while the results hold
-                                // focus. Debounced so a focus bounce during the
-                                // column re-layout cannot make it blink.
-                                scheduleInputAreaHide(140L)
+                                // Il focus è entrato nella griglia: il pannello
+                                // sinistro collassa subito, senza attesa né
+                                // animazione, così le colonne restano stabili.
+                                hideInputArea()
                             },
                             onItemClick = { id, type, addonBaseUrl ->
                                 // Save focus state to ViewModel before navigating
@@ -1140,10 +1091,10 @@ fun SearchScreen(
                                 }
                             },
                             onFirstColumnLeftPress = {
-                                if (focusPrimeRail?.invoke() != true) {
-                                    showInputArea()
-                                    pendingKeyboardFocus = true
-                                }
+                                // SINISTRA dalla prima colonna apre la tastiera
+                                // virtuale e la focalizza (non il rail: resta
+                                // raggiungibile da tastiera/Scopri/BACK).
+                                requestKeyboardFocus()
                             },
                             onFirstRowUpPress = {
                                 // Up from the first row always returns to the
@@ -1413,16 +1364,15 @@ private fun SearchInputField(
                         }
 
                         // Scopri sits in the same row, left of the field: up jumps
-                        // there directly instead of wrapping around to the results.
+                        // there directly. Se "Scopri" non è composto (fuori dalla
+                        // Ricerca) SU non ripiega sui risultati: resta sul campo.
                         KeyEvent.KEYCODE_DPAD_UP -> {
-                            if (keyEvent.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) {
+                            if (keyEvent.nativeKeyEvent.action == KeyEvent.ACTION_DOWN &&
+                                showDiscoverButton
+                            ) {
                                 if (runCatching { discoverFocusRequester.requestFocus() }
                                         .getOrDefault(false)
                                 ) {
-                                    return@onPreviewKeyEvent true
-                                }
-                                if (canMoveToResults) {
-                                    onMoveToResults()
                                     return@onPreviewKeyEvent true
                                 }
                             }
@@ -1488,7 +1438,7 @@ private fun RecentSearchesPanel(
     onSearchSelected: (String) -> Unit,
     onSectionFocusChanged: (Boolean) -> Unit,
     firstItemFocusRequester: FocusRequester,
-    resultsFocusRequester: FocusRequester? = null,
+    onMoveToResults: (() -> Unit)? = null,
     onSubmit: () -> Unit,
     onItemFocused: (Int) -> Unit = {}
 ) {
@@ -1520,21 +1470,29 @@ private fun RecentSearchesPanel(
                     .onFocusChanged { state ->
                         if (state.isFocused) onItemFocused(index)
                     }
-                    .then(
-                        // Right from a recent search jumps straight into the results grid,
-                        // same as the virtual keyboard's last column.
-                        if (resultsFocusRequester != null) {
-                            Modifier.focusProperties { right = resultsFocusRequester }
-                        } else {
-                            Modifier
-                        }
-                    )
                     .onPreviewKeyEvent { keyEvent ->
-                        if (keyEvent.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_DPAD_DOWN && isLast) {
-                            if (keyEvent.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) {
-                                onSubmit()
+                        if (keyEvent.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) {
+                            when (keyEvent.nativeKeyEvent.keyCode) {
+                                // DESTRA da una ricerca recente entra nella
+                                // griglia sulla prima card, con pannello chiuso.
+                                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                                    if (onMoveToResults != null) {
+                                        onMoveToResults()
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                KeyEvent.KEYCODE_DPAD_DOWN -> {
+                                    if (isLast) {
+                                        onSubmit()
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                else -> false
                             }
-                            true
                         } else {
                             false
                         }
@@ -1578,7 +1536,6 @@ private fun SingleSearchResultsGrid(
     focusedItemIndex: Int = -1,
     restorerFocusedIndex: Int = -1,
     onItemFocused: (itemIndex: Int) -> Unit = {},
-    entryFocusRequester: FocusRequester? = null,
     onFirstColumnLeftPress: () -> Unit = {},
     onFirstRowUpPress: () -> Unit = {},
     showLoadingFooter: Boolean = false,
@@ -1602,8 +1559,8 @@ private fun SingleSearchResultsGrid(
             lastRequestedFocusItemKey = null
         }
         // A shorter result set (new query, dropped duplicates) can leave the last
-        // focused index pointing past the end of the list: entry target and
-        // focus restorer would then aim at a card that no longer exists.
+        // focused index pointing past the end of the list: focus restorer would
+        // then aim at a card that no longer exists.
         if (lastFocusedItemIndex >= entries.size) {
             lastFocusedItemIndex = -1
         }
@@ -1617,14 +1574,14 @@ private fun SingleSearchResultsGrid(
             if (lastRequestedFocusItemKey == targetKey) return@LaunchedEffect
             val requester = itemFocusRequestersByKey.getOrPut(targetKey) { FocusRequester() }
             repeat(2) { withFrameNanos { } }
-            var focused = runCatching { requester.requestFocus() }.isSuccess
+            var focused = runCatching { requester.requestFocus() }.getOrDefault(false)
             if (!focused) {
                 // The grid can be restored further down the list, leaving the
                 // target card uncomposed: scroll it into view and retry instead
                 // of leaving focus stuck on the keyboard.
                 runCatching { gridState.scrollToItem(focusedItemIndex) }
                 repeat(2) { withFrameNanos { } }
-                focused = runCatching { requester.requestFocus() }.isSuccess
+                focused = runCatching { requester.requestFocus() }.getOrDefault(false)
             }
             if (focused) {
                 lastRequestedFocusItemKey = targetKey
@@ -1646,26 +1603,6 @@ private fun SingleSearchResultsGrid(
                 (posterCardStyle.width + horizontalSpacing)
             cols.toInt().coerceAtLeast(1)
         }
-        // The keyboard's right-arrow FocusRequester lives on exactly one card. If
-        // that card is off screen (restored scroll position, shorter result set)
-        // the requester is never attached and the move fails silently, so aim it
-        // at a card that is on screen right now.
-        //
-        // Read layoutInfo through derivedStateOf: every LazyGrid measure publishes
-        // a new measure result, and reading it directly in composition made this
-        // lambda recompose on every measure. Recomposing rewrote the item
-        // provider, which requested another measure: an endless ~60fps
-        // recompose/measure/draw loop even while the grid was standing still.
-        // The derived state only invalidates when the visible indices change.
-        val visibleIndices by remember(gridState) {
-            derivedStateOf { gridState.layoutInfo.visibleItemsInfo.map { it.index } }
-        }
-        val entryTargetIndex = (if (lastFocusedItemIndex >= 0 && lastFocusedItemIndex in visibleIndices) {
-            lastFocusedItemIndex
-        } else {
-            visibleIndices.firstOrNull() ?: 0
-        }).coerceIn(0, (entries.size - 1).coerceAtLeast(0))
-
         LazyVerticalGrid(
             state = gridState,
             columns = GridCells.Fixed(columns),
@@ -1694,8 +1631,6 @@ private fun SingleSearchResultsGrid(
                 contentType = { _, entry -> entry.item.apiType }
             ) { index, entry ->
                 val isFirstColumn = index % columns == 0
-                val isEntryTarget = interactive && entryFocusRequester != null &&
-                    index == entryTargetIndex
                 val cardFocusRequester = if (interactive) {
                     remember(entry.key()) {
                         itemFocusRequestersByKey.getOrPut(entry.key()) { FocusRequester() }
@@ -1713,9 +1648,6 @@ private fun SingleSearchResultsGrid(
                     showLabel = showPosterLabels,
                     isWatched = latestIsItemWatched(entry.item),
                     focusRequester = cardFocusRequester,
-                    // The keyboard/recents right-arrow target must live on the focusable
-                    // Card: attaching it to the outer Column never receives focus.
-                    extraFocusRequester = if (isEntryTarget) entryFocusRequester else null,
                     // Posters streaming in during live search: no fade-in animation, the
                     // per-frame invalidations jank the Fire TV while the grid fills up.
                     imageCrossfade = false,
@@ -1724,10 +1656,8 @@ private fun SingleSearchResultsGrid(
                     },
                     onFocused = {
                         if (interactive) {
-                            if (lastFocusedItemIndex != index) {
-                                lastFocusedItemIndex = index
-                                latestOnItemFocused(index)
-                            }
+                            lastFocusedItemIndex = index
+                            latestOnItemFocused(index)
                         }
                     },
                     modifier = Modifier.then(

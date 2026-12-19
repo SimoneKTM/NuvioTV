@@ -673,6 +673,137 @@ class SearchResultsRankingTest {
         assertTrue(intent.isUnrelatedNamesake(wrongYear))
     }
 
+    @Test
+    fun `confirmed saga continuations lead group D before more famous textual matches`() {
+        val intent = intent(
+            query = "la casa di",
+            primary = listOf(intentTitle("La casa di carta", votes = 19873, year = 2017)),
+            sameSaga = listOf(
+                intentTitle("La casa di carta: Il fenomeno", votes = 1095, year = 2020, type = ContentType.MOVIE),
+                intentTitle("La casa di carta: Corea", votes = 738, year = 2022)
+            )
+        )
+        val anchor = preview(id = "carta", name = "La casa di carta", year = 2017, votes = 19873)
+        val jack = preview(
+            id = "jack",
+            name = "La casa di Jack",
+            year = 2018,
+            votes = 3238,
+            type = ContentType.MOVIE
+        )
+        val phenomenon = preview(
+            id = "fenomeno",
+            name = "La casa di carta: Il fenomeno",
+            year = 2020,
+            votes = 1095,
+            type = ContentType.MOVIE
+        )
+        val korea = preview(id = "corea", name = "La casa di carta: Corea", year = 2022, votes = 738)
+
+        val ordered = orderSearchResults(
+            mode = SearchSortMode.POPULARITY,
+            items = listOf(jack, korea, phenomenon, anchor),
+            query = "la casa di",
+            intent = intent
+        )
+
+        // A first, then the two confirmed continuations (more famous first),
+        // then Jack: without the saga tie-break his 3238 votes would win D.
+        assertEquals(listOf("carta", "fenomeno", "corea", "jack"), ordered.map { it.id })
+    }
+
+    @Test
+    fun `title continuation needs the full anchor plus a real subtitle separator`() {
+        assertTrue(searchIsTitleContinuation("La casa di carta", "La casa di carta: Corea"))
+        assertTrue(searchIsTitleContinuation("La casa di carta", "La casa di carta: Il fenomeno"))
+        assertTrue(searchIsTitleContinuation("La casa di carta", "La casa di carta - Corea"))
+        // Shape alone is not proof: the same pattern matches unrelated namesakes.
+        assertTrue(searchIsTitleContinuation("Wanted", "Wanted - Vivo o morto"))
+        assertFalse(searchIsTitleContinuation("La casa di carta", "La casa di Jack"))
+        assertFalse(searchIsTitleContinuation("House", "House of Cards"))
+        assertFalse(searchIsTitleContinuation("Dexter", "Dexter's Laboratory"))
+        assertFalse(searchIsTitleContinuation("Ant", "Ant-Man"))
+    }
+
+    @Test
+    fun `confirmed saga proof rejects same genre namesakes`() {
+        val anchor = SagaMetadata(
+            networkIds = setOf(213),
+            companyIds = setOf(100783),
+            originalTitleKey = "la casa de papel"
+        )
+        val korea = SagaMetadata(
+            networkIds = setOf(213),
+            companyIds = setOf(11, 12, 13),
+            originalTitleKey = "corea"
+        )
+        val phenomenon = SagaMetadata(companyIds = setOf(100783))
+        val wanted = SagaMetadata(
+            companyIds = setOf(33),
+            originalTitleKey = "wanted dead or alive"
+        )
+        val taken = SagaMetadata(
+            companyIds = setOf(34),
+            originalTitleKey = "taken the search for sophie parker"
+        )
+
+        // Corea passes via Netflix, Il fenomeno via Vancouver Media.
+        assertTrue(hasConfirmedSagaProof(anchor, korea))
+        assertTrue(hasConfirmedSagaProof(anchor, phenomenon))
+        // Same type/genre is not enough: different studio and original title.
+        assertFalse(hasConfirmedSagaProof(anchor, wanted))
+        assertFalse(hasConfirmedSagaProof(anchor, taken))
+    }
+
+    @Test
+    fun `confirmed saga continuation leads weak band on a typo query`() {
+        val intent = intent(
+            query = "dextr",
+            primary = listOf(intentTitle("Dexter", votes = 6130, year = 2006)),
+            related = listOf(intentTitle("Dexter: New Blood", votes = 3000, year = 2021)),
+            sameCastOrCrew = listOf(intentTitle("Friends", votes = 9000, year = 1994)),
+            sameSaga = listOf(intentTitle("Dexter: Early Cuts", votes = 44, year = 2009)),
+            typoAnchorTitle = "Dexter",
+            isDirectLookup = true
+        )
+        val anchor = preview(id = "dexter", name = "Dexter", year = 2006, votes = 6130)
+        val newBlood = preview(id = "new-blood", name = "Dexter: New Blood", year = 2021, votes = 3000)
+        val friends = preview(id = "friends", name = "Friends", year = 1994, votes = 9000, type = ContentType.SERIES)
+        val laboratory = preview(
+            id = "laboratory",
+            name = "Dexter's Laboratory",
+            year = 1996,
+            votes = 4500
+        )
+        val darkDefender = preview(
+            id = "dark-defender",
+            name = "Dexter: The Dark Defender",
+            year = 2007,
+            votes = 120
+        )
+        val earlyCuts = preview(
+            id = "early-cuts",
+            name = "Dexter: Early Cuts",
+            year = 2009,
+            votes = 44
+        )
+
+        val ordered = orderSearchResults(
+            mode = SearchSortMode.POPULARITY,
+            items = listOf(laboratory, darkDefender, earlyCuts, friends, newBlood, anchor),
+            query = "dextr",
+            intent = intent
+        )
+
+        // A, B, C keep their bands; Early Cuts (confirmed saga, in E because of
+        // the typo) leads the weak matches ahead of the far more famous
+        // "Dexter's Laboratory" and "Dexter: The Dark Defender".
+        assertEquals(
+            listOf("dexter", "new-blood", "friends", "early-cuts", "laboratory", "dark-defender"),
+            ordered.map { it.id }
+        )
+    }
+
     private fun intentCandidate(
         id: Int,
         mediaType: String,
@@ -695,6 +826,7 @@ class SearchResultsRankingTest {
         primary: List<SearchIntentTitle> = emptyList(),
         related: List<SearchIntentTitle> = emptyList(),
         sameCastOrCrew: List<SearchIntentTitle> = emptyList(),
+        sameSaga: List<SearchIntentTitle> = emptyList(),
         fameByTitle: Map<String, Int> = emptyMap(),
         typoAnchorTitle: String? = null,
         isDirectLookup: Boolean = false
@@ -703,6 +835,7 @@ class SearchResultsRankingTest {
         primary = primary,
         related = related,
         sameCastOrCrew = sameCastOrCrew,
+        sameSaga = sameSaga,
         expansionQueries = emptyList(),
         fameByTitle = fameByTitle,
         typoAnchorTitle = typoAnchorTitle,

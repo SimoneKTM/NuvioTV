@@ -3,6 +3,7 @@ package com.nuvio.tv.ui.screens.search
 import androidx.compose.runtime.Immutable
 import com.nuvio.tv.domain.model.ContentType
 import com.nuvio.tv.domain.model.MetaPreview
+import kotlinx.serialization.Serializable
 
 /** Intent bands used by the popularity sort. Lower = earlier. */
 internal const val SEARCH_GROUP_PRIMARY = 0
@@ -20,6 +21,7 @@ internal const val SEARCH_GROUP_WEAK = 4
  * fame of the 2023 show.
  */
 @Immutable
+@Serializable
 data class SearchIntentTitle(
     val displayTitle: String,
     val displayNormalized: String,
@@ -71,7 +73,13 @@ data class SearchIntentTitle(
 internal data class SearchIntentRank(
     val group: Int,
     val order: Int,
-    val fame: Int
+    val fame: Int,
+    /**
+     * True inside D/E: direct continuation confirmed by shared network/company/
+     * collection. A typo query puts even the saga continuation in E ("dextr" →
+     * "Dexter: Early Cuts"), so it must still lead its band.
+     */
+    val confirmedSaga: Boolean = false
 )
 
 /**
@@ -87,12 +95,20 @@ internal data class SearchIntentRank(
  *    real fame instead of the addon's missing vote count.
  */
 @Immutable
+@Serializable
 data class SearchIntent(
     val query: String,
     val primary: List<SearchIntentTitle> = emptyList(),
     val related: List<SearchIntentTitle> = emptyList(),
     /** Group C: other titles with the same top-billed cast or director/creator. */
     val sameCastOrCrew: List<SearchIntentTitle> = emptyList(),
+    /**
+     * Group D tie-break only: direct continuations of the anchor title
+     * ("La casa di carta: Corea") confirmed by a strong TMDB link (same
+     * network, production company, collection or exact original title).
+     * They stay in D but lead the other textual matches.
+     */
+    val sameSaga: List<SearchIntentTitle> = emptyList(),
     /** Similar titles for the explicit Inspiration mode; each is still resolved against add-ons. */
     val inspiration: List<SearchIntentTitle> = emptyList(),
     val expansionQueries: List<String> = emptyList(),
@@ -249,10 +265,14 @@ data class SearchIntent(
                 sameCastOrCrew.indexOfFirst { it.matchesNormalized(normalized, item, strict = true, itemYears = years) }
             else -> 0
         }
+        val confirmedSaga = group >= SEARCH_GROUP_TEXT && sameSaga.any {
+            it.matchesNormalized(normalized, item, strict = true, itemYears = years)
+        }
         return SearchIntentRank(
             group = group,
             order = order,
-            fame = fameOfNormalized(normalized, item)
+            fame = fameOfNormalized(normalized, item),
+            confirmedSaga = confirmedSaga
         )
     }
 

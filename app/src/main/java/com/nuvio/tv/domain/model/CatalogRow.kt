@@ -1,10 +1,12 @@
 package com.nuvio.tv.domain.model
 
 import androidx.compose.runtime.Immutable
+import kotlinx.serialization.Serializable
 
 private const val DUPLICATE_PAGE_ADVANCE_LIMIT = 3
 
 @Immutable
+@Serializable
 data class CatalogRow(
     val addonId: String,
     val addonName: String,

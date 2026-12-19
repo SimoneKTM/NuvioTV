@@ -1,8 +1,10 @@
 package com.nuvio.tv.domain.model
 
 import androidx.compose.runtime.Immutable
+import kotlinx.serialization.Serializable
 
 @Immutable
+@Serializable
 data class MetaPreview(
     val id: String,
     val type: ContentType,

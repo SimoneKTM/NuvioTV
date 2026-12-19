@@ -7,6 +7,7 @@ import com.nuvio.tv.R
 import com.nuvio.tv.core.network.NetworkResult
 import com.nuvio.tv.data.local.LayoutPreferenceDataStore
 import com.nuvio.tv.data.local.SearchHistoryDataStore
+import com.nuvio.tv.data.local.TmdbSettingsDataStore
 import com.nuvio.tv.data.remote.mood.MoodApiException
 import com.nuvio.tv.data.remote.mood.MoodChip
 import com.nuvio.tv.data.remote.mood.MoodFeedbackRequest
@@ -52,6 +53,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
@@ -74,6 +76,8 @@ class SearchViewModel @Inject constructor(
     private val watchedSeriesStateHolder: com.nuvio.tv.data.local.WatchedSeriesStateHolder,
     val posterOptions: com.nuvio.tv.ui.components.posteroptions.PosterOptionsController,
     private val searchIntentResolver: SearchIntentResolver,
+    private val searchResultsCache: SearchResultsCache,
+    private val tmdbSettingsDataStore: TmdbSettingsDataStore,
     private val moodSearchApi: MoodSearchApi,
     @ApplicationContext private val context: Context
 ) : ViewModel() {
@@ -122,6 +126,10 @@ class SearchViewModel @Inject constructor(
     private var liveSearchJob: Job? = null
     private var lastRequestKey: String? = null
     private var lastCompletedRequestKey: String? = null
+    /** Query key whose finished grid is waiting to be written to [searchResultsCache]. */
+    private var pendingCacheRequestKey: String? = null
+    private var pendingCacheGeneration = 0L
+    private var cacheSaveJob: Job? = null
     private var hasRenderedFirstCatalog = false
     private var pendingCatalogResponses = 0
     /**
@@ -182,6 +190,9 @@ class SearchViewModel @Inject constructor(
          * one run without making the first results feel delayed.
          */
         const val LIVE_SEARCH_DEBOUNCE_MS = 450L
+
+        /** Quiet time after the last row update before the completed search is cached. */
+        const val SEARCH_CACHE_SETTLE_MS = 900L
 
         const val MAX_SUGGESTIONS = 8
         const val MAX_RECENT_SEARCHES = 8
@@ -658,7 +669,10 @@ class SearchViewModel @Inject constructor(
                 lastRequestKey = null
                 lastCompletedRequestKey = null
                 cancelSearchRun()
-                performSearch(uiState.value.submittedQuery.ifBlank { uiState.value.query })
+                performSearch(
+                    uiState.value.submittedQuery.ifBlank { uiState.value.query },
+                    bypassCache = true
+                )
             }
             is SearchEvent.DiscoverTypeChanged -> onDiscoverTypeChanged(event.type)
             is SearchEvent.DiscoverCatalogChanged -> onDiscoverCatalogChanged(event.catalogKey)
@@ -1247,30 +1261,83 @@ class SearchViewModel @Inject constructor(
         catalogRowsGateOpen = true
         searchIntentGate?.complete(Unit)
         searchIntentGate = null
+        pendingCacheRequestKey = null
+        pendingCacheGeneration = 0L
+        cacheSaveJob?.cancel()
+        cacheSaveJob = null
     }
 
     /**
      * Identifies a search by everything that changes what it would return: the query, the released
-     * filter, and the exact set of catalogs it would hit. Enabling an addon or flipping the filter
-     * changes the key, so those still refetch.
+     * filter, the search language, and the exact set of catalogs it would hit (with addon versions,
+     * so updating an addon invalidates its cached searches). Enabling an addon or flipping the
+     * filter changes the key, so those still refetch.
      */
     private fun buildRequestKey(
         query: String,
-        searchTargets: List<Pair<Addon, CatalogDescriptor>>
+        searchTargets: List<Pair<Addon, CatalogDescriptor>>,
+        language: String
     ): String = buildString {
         append(query.lowercase())
         append('|')
         append(hideUnreleasedContent)
         append('|')
+        append(language)
+        append('|')
         append(
             searchTargets.joinToString(separator = "|") { (addon, catalog) ->
-                "${addon.baseUrl}:${catalog.apiType}:${catalog.id}"
+                "${addon.baseUrl}:${addon.version}:${catalog.apiType}:${catalog.id}"
             }
         )
     }
 
+    /** Rows worth persisting: ordered, real items only, without shimmer placeholders. */
+    private fun cacheableSearchRows(): List<CatalogRow> =
+        catalogOrder.mapNotNull { key ->
+            catalogsMap[key]?.let { row ->
+                if (row.items.any { !it.isSearchPlaceholder() }) {
+                    row.copy(
+                        items = row.items.filterNot { it.isSearchPlaceholder() },
+                        isLoading = false
+                    )
+                } else {
+                    null
+                }
+            }
+        }
 
-    private fun performSearch(rawQuery: String) {
+    private fun displayRows(rows: List<CatalogRow>): List<CatalogRow> {
+        if (!hideUnreleasedContent) return rows
+        val today = LocalDate.now()
+        return rows.map { row -> row.filterReleasedItems(today) }
+    }
+
+    /**
+     * Persists the current grid shortly after rows stop changing. Expansions and
+     * load-more arrive after the base pass, so a single snapshot at base time
+     * would miss them; the debounce keeps one write per settled grid.
+     */
+    private fun scheduleSearchCacheSave() {
+        val requestKey = pendingCacheRequestKey ?: return
+        val generation = pendingCacheGeneration
+        if (generation != searchGeneration) return
+        cacheSaveJob?.cancel()
+        cacheSaveJob = viewModelScope.launch {
+            kotlinx.coroutines.delay(SEARCH_CACHE_SETTLE_MS)
+            if (generation != searchGeneration || pendingCacheRequestKey != requestKey) return@launch
+            // Wait until TMDB intent has resolved: the cached order must be final.
+            if (!catalogRowsGateOpen) return@launch
+            val rows = cacheableSearchRows()
+            searchResultsCache.put(requestKey, uiState.value.searchIntent, rows)
+            android.util.Log.d(
+                "SearchVM",
+                "search cache saved query='${uiState.value.submittedQuery}' " +
+                    "rows=${rows.size} items=${rows.sumOf { it.items.size }}"
+            )
+        }
+    }
+
+    private fun performSearch(rawQuery: String, bypassCache: Boolean = false) {
         val query = rawQuery.trim()
         suggestionJob?.cancel()
         _uiState.update {
@@ -1335,7 +1402,10 @@ class SearchViewModel @Inject constructor(
             // search had already run the query tore the rows down and refetched everything, and
             // deleting a letter then retyping it did the same. A run that was cancelled part way
             // is deliberately not counted, so it gets to finish rather than staying half filled.
-            val requestKey = buildRequestKey(query, searchTargets)
+            val metadataLanguage = runCatching {
+                tmdbSettingsDataStore.settings.first().language
+            }.getOrDefault("en")
+            val requestKey = buildRequestKey(query, searchTargets, metadataLanguage)
             // An error on screen is never "already satisfied": Done/Retry must refetch.
             val alreadySatisfied = requestKey == lastRequestKey &&
                 (requestKey == lastCompletedRequestKey || activeSearchJobs.any { it.isActive }) &&
@@ -1344,6 +1414,59 @@ class SearchViewModel @Inject constructor(
                 // The synchronous submit above already raised isSearching.
                 _uiState.update { it.copy(isSearching = false) }
                 return@launch
+            }
+
+            // Repeated search: restore the whole grid (rows + TMDB intent) from the
+            // cache instead of waiting for TMDB and the addons again.
+            if (!bypassCache) {
+                val cached = searchResultsCache.get(requestKey)
+                if (cached != null && isCurrentSearch(generation, query) && activeSearchQuery == query) {
+                    pendingCacheRequestKey = null
+                    pendingCacheGeneration = 0L
+                    cacheSaveJob?.cancel()
+                    cacheSaveJob = null
+                    catalogRowsUpdateJob?.cancel()
+                    activeSearchJobs.forEach { it.cancel() }
+                    activeSearchJobs = emptyList()
+                    resetCatalogAccumulator()
+                    cached.rows.forEach { row ->
+                        val key = catalogKey(
+                            addonId = row.addonId,
+                            addonBaseUrl = row.addonBaseUrl,
+                            type = row.apiType,
+                            catalogId = row.catalogId
+                        )
+                        catalogsMap[key] = row
+                        if (key !in catalogOrder) catalogOrder.add(key)
+                    }
+                    hasRenderedFirstCatalog = cached.rows.isNotEmpty()
+                    pendingCatalogResponses = 0
+                    catalogRowsGateOpen = true
+                    lastRequestKey = requestKey
+                    lastCompletedRequestKey = requestKey
+                    val ageMs = (System.currentTimeMillis() - cached.savedAtMs).coerceAtLeast(0L)
+                    _uiState.update {
+                        it.copy(
+                            isSearching = false,
+                            error = null,
+                            installedAddons = addons,
+                            searchIntent = cached.intent,
+                            catalogRows = displayRows(cached.rows)
+                        )
+                    }
+                    android.util.Log.d(
+                        "SearchVM",
+                        "search cache hit query='$query' rows=${cached.rows.size} " +
+                            "items=${cached.rows.sumOf { it.items.size }} ageMs=$ageMs"
+                    )
+                    if (cached.rows.any { row -> row.items.isNotEmpty() }) {
+                        viewModelScope.launch {
+                            searchHistoryDataStore.saveRecentSearch(query, MAX_RECENT_SEARCHES)
+                        }
+                    }
+                    return@launch
+                }
+                android.util.Log.d("SearchVM", "search cache miss query='$query'")
             }
             lastRequestKey = requestKey
             android.util.Log.d(
@@ -1530,7 +1653,8 @@ class SearchViewModel @Inject constructor(
                         "primary=${intent.primary.map { it.displayTitle }} " +
                         "related=${intent.related.map { it.displayTitle }} " +
                         "castCrew=${intent.sameCastOrCrew.map { it.displayTitle }} " +
-                    "expansions=${expansions.map { it.first }}"
+                        "saga=${intent.sameSaga.map { it.displayTitle }} " +
+                        "expansions=${expansions.map { it.first }}"
                 )
                 // Don't fan every related title out to every catalog at once: that
                 // creates a burst of 20-30 calls and providers respond with 429.
@@ -1607,6 +1731,11 @@ class SearchViewModel @Inject constructor(
                             (baseSuccessKeys.size >= searchTargets.size || fallbackComplete)
                         ) {
                             lastCompletedRequestKey = requestKey
+                            // Completed run: cache it once the grid settles (gate open,
+                            // expansions arrived) so a repeat query opens instantly.
+                            pendingCacheRequestKey = requestKey
+                            pendingCacheGeneration = generation
+                            scheduleSearchCacheSave()
                         }
                         android.util.Log.d(
                             "SearchVM",
@@ -2021,6 +2150,9 @@ class SearchViewModel @Inject constructor(
                 catalogRows = filteredRows
             )
         }
+        // Expansions and load-more land after the base search finished: refresh
+        // the cached snapshot once the grid stops changing.
+        scheduleSearchCacheSave()
     }
 
     private suspend fun loadDiscoverCatalogs() {

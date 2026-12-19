@@ -2,6 +2,7 @@ package com.nuvio.tv.domain.model
 
 import androidx.compose.runtime.Immutable
 import com.nuvio.tv.core.util.isEpisodeReleaseAired
+import kotlinx.serialization.Serializable
 
 @Immutable
 data class Meta(
@@ -187,6 +188,7 @@ data class Video(
 )
 
 @Immutable
+@Serializable
 data class MetaLink(
     val name: String,
     val category: String,
@@ -194,12 +196,14 @@ data class MetaLink(
 )
 
 @Immutable
+@Serializable
 data class MetaBehaviorHints(
     val defaultVideoId: String? = null,
     val hasScheduledVideos: Boolean? = null
 )
 
 @Immutable
+@Serializable
 data class MetaTrailer(
     val source: String? = null,
     val type: String? = null,

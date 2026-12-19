@@ -75,7 +75,6 @@ internal fun SearchVirtualKeyboard(
     onEnter: () -> Unit,
     firstKeyFocusRequester: FocusRequester,
     searchFieldFocusRequester: FocusRequester? = null,
-    resultsFocusRequester: FocusRequester? = null,
     spaceKeyFocusRequester: FocusRequester? = null,
     onFocusChanged: ((Boolean) -> Unit)? = null,
     onMoveToRecents: (() -> Unit)? = null,
@@ -133,39 +132,42 @@ internal fun SearchVirtualKeyboard(
                                         Modifier
                                     }
                                 )
-                                .then(
-                                    if (isLastColumn && resultsFocusRequester != null) {
-                                        Modifier.focusProperties { right = resultsFocusRequester }
-                                    } else {
-                                        Modifier
-                                    }
-                                )
                                 .onPreviewKeyEvent { event ->
-                                    if (event.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_DPAD_DOWN &&
-                                        event.nativeKeyEvent.action == AndroidKeyEvent.ACTION_DOWN &&
-                                        KEYBOARD_ROWS.last().contains(label)
-                                    ) {
-                                        // Move focus into the action row (space/backspace) first, so those
-                                        // keys are reachable; the action row's own DPAD_DOWN handler then
-                                        // continues to recents/results.
-                                        val focused = if (spaceKeyFocusRequester != null) {
-                                            runCatching { spaceKeyFocusRequester.requestFocus() }.getOrDefault(false)
-                                        } else {
-                                            false
-                                        }
-                                        if (focused) {
-                                            return@onPreviewKeyEvent true
-                                        }
-                                        if (onMoveToRecents != null) {
-                                            onMoveToRecents()
-                                        } else if (onMoveToResults != null) {
-                                            onMoveToResults()
-                                        } else {
-                                            return@onPreviewKeyEvent false
-                                        }
-                                        true
-                                    } else {
+                                    if (event.nativeKeyEvent.action != AndroidKeyEvent.ACTION_DOWN) {
                                         false
+                                    } else {
+                                        when {
+                                            // DESTRA dall'ultima colonna: ingresso deterministico
+                                            // nella prima card dei risultati (pannello chiuso subito).
+                                            event.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_DPAD_RIGHT &&
+                                                isLastColumn && onMoveToResults != null -> {
+                                                onMoveToResults()
+                                                true
+                                            }
+                                            event.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_DPAD_DOWN &&
+                                                KEYBOARD_ROWS.last().contains(label) -> {
+                                                // Move focus into the action row (space/backspace) first, so those
+                                                // keys are reachable; the action row's own DPAD_DOWN handler then
+                                                // continues to recents/results.
+                                                val focused = if (spaceKeyFocusRequester != null) {
+                                                    runCatching { spaceKeyFocusRequester.requestFocus() }.getOrDefault(false)
+                                                } else {
+                                                    false
+                                                }
+                                                if (focused) {
+                                                    return@onPreviewKeyEvent true
+                                                }
+                                                if (onMoveToRecents != null) {
+                                                    onMoveToRecents()
+                                                } else if (onMoveToResults != null) {
+                                                    onMoveToResults()
+                                                } else {
+                                                    return@onPreviewKeyEvent false
+                                                }
+                                                true
+                                            }
+                                            else -> false
+                                        }
                                     }
                                 }
                         ) {
@@ -224,8 +226,18 @@ internal fun SearchVirtualKeyboard(
                     .width(SearchVirtualKeyboardKeySize * 2 + SearchVirtualKeyboardKeyGap)
                     .height(SearchVirtualKeyboardKeySize)
                     .then(
-                        if (resultsFocusRequester != null) {
-                            Modifier.focusProperties { right = resultsFocusRequester }
+                        // DESTRA da backspace entra nella griglia sulla prima card.
+                        if (onMoveToResults != null) {
+                            Modifier.onPreviewKeyEvent { event ->
+                                if (event.nativeKeyEvent.action == AndroidKeyEvent.ACTION_DOWN &&
+                                    event.nativeKeyEvent.keyCode == AndroidKeyEvent.KEYCODE_DPAD_RIGHT
+                                ) {
+                                    onMoveToResults()
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
                         } else {
                             Modifier
                         }

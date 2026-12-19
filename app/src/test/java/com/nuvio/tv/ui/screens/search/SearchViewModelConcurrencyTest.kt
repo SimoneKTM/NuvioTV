@@ -4,7 +4,9 @@ import android.content.Context
 import com.nuvio.tv.core.network.NetworkResult
 import com.nuvio.tv.data.local.LayoutPreferenceDataStore
 import com.nuvio.tv.data.local.SearchHistoryDataStore
+import com.nuvio.tv.data.local.TmdbSettingsDataStore
 import com.nuvio.tv.data.local.WatchedSeriesStateHolder
+import com.nuvio.tv.domain.model.TmdbSettings
 import com.nuvio.tv.domain.model.Addon
 import com.nuvio.tv.domain.model.CatalogDescriptor
 import com.nuvio.tv.domain.model.CatalogExtra
@@ -123,6 +125,13 @@ class SearchViewModelConcurrencyTest {
         val intentResolver = mockk<SearchIntentResolver>()
         coEvery { intentResolver.resolve(any()) } returns null
 
+        val resultsCache = mockk<SearchResultsCache>()
+        coEvery { resultsCache.get(any()) } returns null
+        coEvery { resultsCache.put(any(), any(), any()) } returns Unit
+
+        val tmdbSettings = mockk<TmdbSettingsDataStore>()
+        every { tmdbSettings.settings } returns flowOf(TmdbSettings(language = "it"))
+
         return SearchViewModel(
             addonRepository = addonRepository,
             animeAddonRepository = animeAddons,
@@ -134,6 +143,8 @@ class SearchViewModelConcurrencyTest {
             watchedSeriesStateHolder = watchedSeries,
             posterOptions = mockk<PosterOptionsController>(relaxed = true),
             searchIntentResolver = intentResolver,
+            searchResultsCache = resultsCache,
+            tmdbSettingsDataStore = tmdbSettings,
             moodSearchApi = mockk(relaxed = true),
             context = mockk<Context>(relaxed = true)
         )

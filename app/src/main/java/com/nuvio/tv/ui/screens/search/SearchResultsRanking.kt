@@ -403,7 +403,10 @@ internal fun searchReleaseStamp(item: MetaPreview): Long? {
  *     resolver's order decides, so a famous franchise can outrank an obscure
  *     namesake without any hardcoded title.
  *  2. Inside D/E: match quality first (exact → prefix → word prefix → contains
- *     → all tokens → no match), then real fame (TMDB votes when known).
+ *     → all tokens → no match), then real fame (TMDB votes when known). In D
+ *     and E only, confirmed same-saga titles (shared network/company/
+ *     collection) lead before the other textual matches: "dextr" resolves to
+ *     Dexter, so "Dexter: Early Cuts" stays in E (typo) but leads it.
  *  3. Without an intent (TMDB unavailable) the previous textual ranking still
  *     applies: match quality, then votes, then rating.
  */
@@ -411,6 +414,7 @@ private data class PopularityCandidate(
     val item: MetaPreview,
     val group: Int,
     val order: Int,
+    val sagaPriority: Int,
     val matchQuality: Int,
     val fame: Int,
     val votes: Int,
@@ -420,6 +424,7 @@ private data class PopularityCandidate(
 private val INTENT_POPULARITY_COMPARATOR: Comparator<PopularityCandidate> =
     compareBy<PopularityCandidate> { it.group }
         .thenBy { it.order }
+        .thenBy { it.sagaPriority }
         .thenBy { it.matchQuality }
         .thenByDescending { it.fame }
         .thenByDescending { it.rating }
@@ -441,6 +446,7 @@ private fun popularityCandidates(
                 item = item,
                 group = rank.group,
                 order = rank.order,
+                sagaPriority = if (rank.group >= SEARCH_GROUP_TEXT && !rank.confirmedSaga) 1 else 0,
                 matchQuality = if (rank.group >= SEARCH_GROUP_TEXT) {
                     searchMatchQuality(query, item.name)
                 } else {
@@ -458,6 +464,7 @@ private fun popularityCandidates(
             item = item,
             group = 0,
             order = 0,
+            sagaPriority = 0,
             matchQuality = searchMatchQuality(query, item.name),
             fame = 0,
             votes = item.voteCount ?: -1,
