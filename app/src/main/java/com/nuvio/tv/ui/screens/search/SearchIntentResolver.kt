@@ -39,9 +39,11 @@ private const val MIN_MOVIE_KEYWORD_SPIN_OFF_VOTES = 50
 /** Group C "same cast or director": only the billed leads and the director/creator. */
 private const val MAX_CAST_CREW_CAST = 3
 private const val MAX_CAST_CREW_DIRECTORS = 2
-private const val MAX_CAST_CREW_TITLES = 6
+private const val MAX_CAST_CREW_TITLES = 8
 private const val MAX_CAST_CREW_EXPANSION_QUERIES = 2
+/** A shared cast member needs some fame; a shared director/creator does not. */
 private const val MIN_CAST_CREW_VOTES = 50
+private const val MIN_CAST_CREW_CREW_VOTES = 0
 private const val CAST_CREW_CAST_WEIGHT = 1
 private const val CAST_CREW_CREATOR_WEIGHT = 2
 private const val MAX_ANCHOR_CAST = 15
@@ -1150,7 +1152,16 @@ class SearchIntentResolver @Inject constructor(
                 }
                 .forEach { credit ->
                     credit.toCastCrewWork(anchorKey, excludedTitles)?.let { work ->
-                        personWorks.putIfAbsent("${work.mediaType}:${work.id}", work)
+                        // Same person might be credited both as cast and as
+                        // director/creator on the same title: keep one entry
+                        // and remember the stronger crew link.
+                        val key = "${work.mediaType}:${work.id}"
+                        val existing = personWorks[key]
+                        if (existing == null) {
+                            personWorks[key] = work
+                        } else {
+                            existing.viaCrew = true
+                        }
                     }
                 }
             personWorks.forEach { (key, work) ->
@@ -1159,25 +1170,45 @@ class SearchIntentResolver @Inject constructor(
                     works[key] = work.copy(sharedWeight = weight)
                 } else {
                     current.sharedWeight += weight
+                    current.viaCrew = current.viaCrew || work.viaCrew
                 }
             }
         }
 
+        // Franchise titles first ("ted: the animated series" for "ted"), then
+        // titles reached through the anchor's director/creator, then cast-only
+        // works, then the most famous ones.
+        val anchorTitleKey = searchNormalizeTitle(anchor.title)
+        fun isSameFranchise(title: String): Boolean {
+            if (anchorTitleKey.isEmpty()) return false
+            val key = searchNormalizeTitle(title)
+            return key == anchorTitleKey || key.startsWith("$anchorTitleKey ")
+        }
         return works.values
             .sortedWith(
-                compareByDescending<CastCrewWork> { it.sharedWeight }
+                compareByDescending<CastCrewWork> { isSameFranchise(it.title) }
+                    .thenByDescending { it.viaCrew }
+                    .thenByDescending { it.sharedWeight }
                     .thenByDescending { it.votes }
                     .thenBy { it.title.lowercase(Locale.ROOT) }
             )
             .take(MAX_CAST_CREW_TITLES)
             .map { work ->
                 val displayNormalized = searchNormalizeTitle(work.title)
+                // Addons sometimes shorten "ted: the animated series" to "ted".
+                // The pre-colon part is a safe alias because it still has to
+                // match the TMDB year and media type.
+                val baseAlias = work.title
+                    .substringBefore(':')
+                    .trim()
+                    .takeIf { it.isNotEmpty() && it.length < work.title.length }
                 SearchIntentTitle(
                     displayTitle = work.title,
                     displayNormalized = displayNormalized,
-                    aliases = listOfNotNull(work.originalTitle)
+                    aliases = listOfNotNull(work.originalTitle, baseAlias)
                         .map(::searchNormalizeTitle)
-                        .filter { it.isNotEmpty() && it != displayNormalized },
+                        .filter { it.isNotEmpty() && it != displayNormalized }
+                        .distinct(),
                     year = work.year,
                     type = if (work.mediaType == "tv") ContentType.SERIES else ContentType.MOVIE,
                     fame = work.votes,
@@ -1802,7 +1833,8 @@ private data class CastCrewWork(
     val originalTitle: String?,
     val year: Int?,
     val votes: Int,
-    var sharedWeight: Int = 0
+    var sharedWeight: Int = 0,
+    var viaCrew: Boolean = false
 )
 
 private fun TmdbPersonCreditCast.toCastCrewWork(
@@ -1817,7 +1849,8 @@ private fun TmdbPersonCreditCast.toCastCrewWork(
     votes = voteCount,
     genres = genreIds,
     anchorKey = anchorKey,
-    excludedTitles = excludedTitles
+    excludedTitles = excludedTitles,
+    viaCrew = false
 )
 
 private fun TmdbPersonCreditCrew.toCastCrewWork(
@@ -1832,7 +1865,8 @@ private fun TmdbPersonCreditCrew.toCastCrewWork(
     votes = voteCount,
     genres = genreIds,
     anchorKey = anchorKey,
-    excludedTitles = excludedTitles
+    excludedTitles = excludedTitles,
+    viaCrew = true
 )
 
 private fun buildCastCrewWork(
@@ -1844,7 +1878,8 @@ private fun buildCastCrewWork(
     votes: Int?,
     genres: List<Int>?,
     anchorKey: String,
-    excludedTitles: Set<String>
+    excludedTitles: Set<String>,
+    viaCrew: Boolean
 ): CastCrewWork? {
     if (mediaType != "movie" && mediaType != "tv") return null
     if ("$mediaType:$id" == anchorKey) return null
@@ -1852,7 +1887,10 @@ private fun buildCastCrewWork(
     if (cleanTitle.isEmpty()) return null
     if (searchNormalizeTitle(cleanTitle) in excludedTitles) return null
     val voteCount = votes ?: 0
-    if (voteCount < MIN_CAST_CREW_VOTES) return null
+    // A shared director/creator is a strong link even on a brand-new title
+    // (e.g. "ted: the animated series" had 3 TMDB votes on release day).
+    val minVotes = if (viaCrew) MIN_CAST_CREW_CREW_VOTES else MIN_CAST_CREW_VOTES
+    if (voteCount < minVotes) return null
     if (genres.orEmpty().any { it in CAST_CREW_EXCLUDED_GENRES }) return null
     return CastCrewWork(
         mediaType = mediaType,
@@ -1860,7 +1898,8 @@ private fun buildCastCrewWork(
         title = cleanTitle,
         originalTitle = originalTitle,
         year = date?.take(4)?.toIntOrNull(),
-        votes = voteCount
+        votes = voteCount,
+        viaCrew = viaCrew
     )
 }
 

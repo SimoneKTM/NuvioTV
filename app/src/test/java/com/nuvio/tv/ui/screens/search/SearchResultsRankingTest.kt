@@ -627,6 +627,52 @@ class SearchResultsRankingTest {
         )
     }
 
+    @Test
+    fun `same cast alias matches a shortened addon title with the right year`() {
+        val intent = intent(
+            query = "ted",
+            primary = listOf(intentTitle("ted", votes = 800, year = 2024)),
+            sameCastOrCrew = listOf(
+                intentTitle(
+                    "ted: the animated series",
+                    votes = 3,
+                    year = 2026,
+                    aliases = listOf("ted")
+                )
+            )
+        )
+        val animated = preview(id = "ted-2026", name = "ted", year = 2026)
+        val wrongYear = preview(id = "ted-2025", name = "ted", year = 2025)
+        val castWork = intent.sameCastOrCrew.first()
+
+        // The shortened name is the same as the 2024 primary series: the loose
+        // saga match keeps it in A (and the cast alias stops the namesake
+        // filter from hiding it). If the addon used the full title instead, the
+        // same work would land in C.
+        assertEquals(SEARCH_GROUP_PRIMARY, intent.groupOf(animated))
+        assertFalse(intent.isUnrelatedNamesake(animated))
+        assertTrue(
+            castWork.matchesNormalized(
+                searchNormalizeTitle("ted"),
+                animated,
+                strict = true,
+                itemYears = searchReleaseYears(animated)
+            )
+        )
+
+        // A different year is not the same work: the alias does not match and
+        // the item is filtered as an unrelated namesake of the 2024 series.
+        assertFalse(
+            castWork.matchesNormalized(
+                searchNormalizeTitle("ted"),
+                wrongYear,
+                strict = true,
+                itemYears = searchReleaseYears(wrongYear)
+            )
+        )
+        assertTrue(intent.isUnrelatedNamesake(wrongYear))
+    }
+
     private fun intentCandidate(
         id: Int,
         mediaType: String,

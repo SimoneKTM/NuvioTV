@@ -127,6 +127,12 @@ data class SearchIntent(
         if (normalized.isEmpty()) return false
         val itemYears = searchReleaseYears(item)
         if (itemYears.isEmpty()) return false
+        // A work matched through the anchor's cast/crew is never an unrelated
+        // namesake: "ted" 2026 (the animated series) shares Seth MacFarlane and
+        // Mark Wahlberg with the 2012 movie, even though "ted" 2024 exists.
+        if (sameCastOrCrew.any { it.matchesNormalized(normalized, item, strict = true, itemYears = itemYears) }) {
+            return false
+        }
         val sameName = primary.filter { it.displayNormalized == normalized }
         if (sameName.isEmpty()) return false
         if (sameName.any { it.year == null }) return false
