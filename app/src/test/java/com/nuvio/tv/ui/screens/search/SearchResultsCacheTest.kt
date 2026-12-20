@@ -8,11 +8,17 @@ import com.nuvio.tv.domain.model.MetaPreview
 import com.nuvio.tv.domain.model.MetaTrailer
 import com.nuvio.tv.domain.model.PosterShape
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import java.nio.file.Files
+import java.security.MessageDigest
 
 class SearchResultsCacheTest {
 
@@ -105,6 +111,120 @@ class SearchResultsCacheTest {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun `unresolved and empty snapshots are rejected`() = runBlocking {
+        val dir = Files.createTempDirectory("search-cache-reject").toFile()
+        try {
+            val store = SearchResultsCacheStore(directory = dir)
+            val unresolved = sampleIntent().copy(primary = emptyList(), related = emptyList())
+            assertFalse(unresolved.isResolved)
+
+            assertFalse(store.put("null-intent", null, listOf(sampleRow())))
+            assertFalse(store.put("unresolved", unresolved, listOf(sampleRow())))
+            assertFalse(store.put("empty-rows", sampleIntent(), emptyList()))
+            assertFalse(
+                store.put(
+                    "only-same-cast",
+                    unresolved.copy(sameCastOrCrew = sampleIntent().sameCastOrCrew),
+                    listOf(sampleRow())
+                )
+            )
+
+            assertNull(store.get("null-intent"))
+            assertNull(store.get("unresolved"))
+            assertNull(store.get("empty-rows"))
+            assertNull(store.get("only-same-cast"))
+            assertEquals(0, dir.listFiles { file -> file.name.endsWith(".json") }.orEmpty().size)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `legacy schema and unresolved files on disk are discarded`() = runBlocking {
+        val dir = Files.createTempDirectory("search-cache-legacy").toFile()
+        try {
+            var now = 1_700_000_000_000L
+            val store = SearchResultsCacheStore(directory = dir, clock = { now })
+            val json = Json { encodeDefaults = true }
+            val legacyKey = "dextr|false|it|legacy"
+            cacheFile(dir, legacyKey).writeText(
+                json.encodeToString(
+                    CachedSearchSnapshot(
+                        schema = 1,
+                        key = legacyKey,
+                        savedAtMs = now,
+                        intent = sampleIntent(),
+                        rows = listOf(sampleRow())
+                    )
+                )
+            )
+            // Files from the first release had no "schema" key at all because
+            // it matched the default and encodeDefaults was false: they must
+            // decode as schema 0 (legacy) and be discarded too.
+            val legacyNoFieldKey = "dextr|false|it|legacy-no-field"
+            val sparseJson = Json { encodeDefaults = false; explicitNulls = true }
+            val legacyNoField = sparseJson.encodeToString(
+                CachedSearchSnapshot(
+                    schema = 0,
+                    key = legacyNoFieldKey,
+                    savedAtMs = now,
+                    intent = sampleIntent(),
+                    rows = listOf(sampleRow())
+                )
+            )
+            assertFalse(legacyNoField.contains("\"schema\""))
+            cacheFile(dir, legacyNoFieldKey).writeText(legacyNoField)
+            val unresolvedKey = "dex|false|it|unresolved"
+            cacheFile(dir, unresolvedKey).writeText(
+                json.encodeToString(
+                    CachedSearchSnapshot(
+                        schema = SEARCH_CACHE_SCHEMA,
+                        key = unresolvedKey,
+                        savedAtMs = now,
+                        intent = sampleIntent().copy(primary = emptyList(), related = emptyList()),
+                        rows = listOf(sampleRow())
+                    )
+                )
+            )
+
+            assertNull(store.get(legacyKey))
+            assertNull(store.get(legacyNoFieldKey))
+            assertNull(store.get(unresolvedKey))
+            assertFalse(cacheFile(dir, legacyKey).exists())
+            assertFalse(cacheFile(dir, legacyNoFieldKey).exists())
+            assertFalse(cacheFile(dir, unresolvedKey).exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `valid snapshot still round-trips with current schema`() = runBlocking {
+        val dir = Files.createTempDirectory("search-cache-current").toFile()
+        try {
+            val store = SearchResultsCacheStore(directory = dir)
+            val key = "dextr|false|it|current"
+            assertTrue(store.put(key, sampleIntent(), listOf(sampleRow(), sampleMovieRow())))
+            val cached = SearchResultsCacheStore(directory = dir).get(key)
+            assertNotNull(cached)
+            assertEquals(SEARCH_CACHE_SCHEMA, cached!!.schema)
+            assertTrue(cached.intent!!.isResolved)
+            assertEquals(2, cached.rows.size)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    private fun cacheFile(dir: File, key: String): File {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(key.toByteArray(Charsets.UTF_8))
+        val hash = digest.joinToString(separator = "") { byte ->
+            "%02x".format(byte.toInt() and 0xFF)
+        }
+        return File(dir, "$hash.json")
     }
 
     private fun sampleIntent(): SearchIntent = SearchIntent(

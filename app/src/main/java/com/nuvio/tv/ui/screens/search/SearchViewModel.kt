@@ -124,6 +124,7 @@ class SearchViewModel @Inject constructor(
     private var catalogRowsUpdateJob: Job? = null
     private var suggestionJob: Job? = null
     private var liveSearchJob: Job? = null
+    private var recentSearchSaveJob: Job? = null
     private var lastRequestKey: String? = null
     private var lastCompletedRequestKey: String? = null
     /** Query key whose finished grid is waiting to be written to [searchResultsCache]. */
@@ -196,6 +197,12 @@ class SearchViewModel @Inject constructor(
 
         const val MAX_SUGGESTIONS = 8
         const val MAX_RECENT_SEARCHES = 8
+        /**
+         * A search is written to history only after the query stays settled:
+         * intermediate live-search prefixes ("de", "dex", "dext") must not be
+         * recorded while the user is still typing "dextr".
+         */
+        const val RECENT_SEARCH_SETTLE_MS = 600L
 
         /**
          * OkHttp alone allows 30s connect / 60s read. One dead addon used to hold
@@ -696,6 +703,8 @@ class SearchViewModel @Inject constructor(
         // A typed query is a new search: the detail position saved for the
         // previous one must not restore focus/scroll over the new results.
         hasSavedSearchFocus = false
+        // Drop a pending history write for a prefix of what is being typed now.
+        cancelPendingRecentSearchSave()
         // The semantic layer describes the previous phrase: drop it while the
         // user types and let the next submit re-resolve it. In-flight mood
         // responses for the old query must not reorder the new results.
@@ -1008,7 +1017,7 @@ class SearchViewModel @Inject constructor(
                     _uiState.update { it.copy(moodLoading = false) }
                 }
                 if (query.isNotEmpty()) {
-                    searchHistoryDataStore.saveRecentSearch(query, MAX_RECENT_SEARCHES)
+                    scheduleRecentSearchSave(query)
                 }
             } catch (error: CancellationException) {
                 throw error
@@ -1226,6 +1235,32 @@ class SearchViewModel @Inject constructor(
         }
     }
 
+    private fun cancelPendingRecentSearchSave() {
+        recentSearchSaveJob?.cancel()
+        recentSearchSaveJob = null
+    }
+
+    /**
+     * Records a query only after it remains the current settled search, so live
+     * prefixes or stale mood completions never crowd out what the user typed.
+     */
+    private fun scheduleRecentSearchSave(query: String) {
+        val normalized = query.trim()
+        if (normalized.isEmpty()) return
+        recentSearchSaveJob?.cancel()
+        recentSearchSaveJob = viewModelScope.launch {
+            delay(RECENT_SEARCH_SETTLE_MS)
+            val state = uiState.value
+            if (state.query.trim() != normalized || state.submittedQuery.trim() != normalized) {
+                return@launch
+            }
+            searchHistoryDataStore.saveRecentSearch(normalized, MAX_RECENT_SEARCHES)
+        }
+    }
+
+    private fun hasRealSearchResults(): Boolean =
+        catalogsMap.values.any { row -> row.items.any { !it.isSearchPlaceholder() } }
+
     private fun resetCatalogAccumulator() {
         catalogsMap.clear()
         catalogOrder.clear()
@@ -1327,11 +1362,17 @@ class SearchViewModel @Inject constructor(
             if (generation != searchGeneration || pendingCacheRequestKey != requestKey) return@launch
             // Wait until TMDB intent has resolved: the cached order must be final.
             if (!catalogRowsGateOpen) return@launch
+            val state = uiState.value
+            val intent = state.searchIntent ?: return@launch
+            if (!intent.isResolved) return@launch
+            val query = state.submittedQuery.trim()
+            if (query.isEmpty() || !intent.query.equals(query, ignoreCase = true)) return@launch
             val rows = cacheableSearchRows()
-            searchResultsCache.put(requestKey, uiState.value.searchIntent, rows)
+            if (rows.isEmpty()) return@launch
+            searchResultsCache.put(requestKey, intent, rows)
             android.util.Log.d(
                 "SearchVM",
-                "search cache saved query='${uiState.value.submittedQuery}' " +
+                "search cache saved query='$query' " +
                     "rows=${rows.size} items=${rows.sumOf { it.items.size }}"
             )
         }
@@ -1353,6 +1394,7 @@ class SearchViewModel @Inject constructor(
         }
 
         if (query.length < MIN_SEARCH_QUERY_LENGTH) {
+            cancelPendingRecentSearchSave()
             cancelSearchRun()
             catalogRowsUpdateJob?.cancel()
             resetCatalogAccumulator()
@@ -1459,10 +1501,8 @@ class SearchViewModel @Inject constructor(
                         "search cache hit query='$query' rows=${cached.rows.size} " +
                             "items=${cached.rows.sumOf { it.items.size }} ageMs=$ageMs"
                     )
-                    if (cached.rows.any { row -> row.items.isNotEmpty() }) {
-                        viewModelScope.launch {
-                            searchHistoryDataStore.saveRecentSearch(query, MAX_RECENT_SEARCHES)
-                        }
+                    if (cached.rows.any { row -> row.items.any { !it.isSearchPlaceholder() } }) {
+                        scheduleRecentSearchSave(query)
                     }
                     return@launch
                 }
@@ -1723,33 +1763,41 @@ class SearchViewModel @Inject constructor(
                         semaphore = extraQuerySemaphore
                     )
                     if (isCurrentSearch(generation, query)) {
+                        val hasRealResults = hasRealSearchResults()
+                        val resolvedIntent = uiState.value.searchIntent?.takeIf { it.isResolved }
                         // Only mark the run complete when the base answered or the
-                        // fallback filled the hole. If every request failed, leave
-                        // the key unset so a later Done/Retry does not no-op.
+                        // fallback filled the hole. A partially failed run that still
+                        // has real results and a resolved intent is complete enough:
+                        // retrying a 429 catalog automatically would only loop, and
+                        // the usable grid must still be cacheable.
                         if (
                             catalogsMap.isNotEmpty() &&
-                            (baseSuccessKeys.size >= searchTargets.size || fallbackComplete)
+                            (baseSuccessKeys.size >= searchTargets.size ||
+                                fallbackComplete ||
+                                (resolvedIntent != null && hasRealResults))
                         ) {
                             lastCompletedRequestKey = requestKey
+                        }
+                        if (hasRealResults) {
                             // Completed run: cache it once the grid settles (gate open,
                             // expansions arrived) so a repeat query opens instantly.
+                            // scheduleSearchCacheSave() re-checks that the intent is
+                            // resolved and belongs to this query before writing.
                             pendingCacheRequestKey = requestKey
                             pendingCacheGeneration = generation
                             scheduleSearchCacheSave()
+                            // Remembered once it has actually returned something, so
+                            // backing out still saves what you typed while typos that
+                            // match nothing never get recorded.
+                            scheduleRecentSearchSave(query)
                         }
                         android.util.Log.d(
                             "SearchVM",
                             "search finished query='$query' catalogsOk=${catalogsMap.size} " +
                                 "fallbackComplete=$fallbackComplete " +
+                                "intentResolved=${resolvedIntent != null} " +
                                 "error=${uiState.value.error} rows=${uiState.value.catalogRows.size}"
                         )
-                        // Remembered once it has actually returned something, so backing out still
-                        // saves what you typed while typos that match nothing never get recorded.
-                        if (catalogsMap.values.any { row -> row.items.isNotEmpty() }) {
-                            viewModelScope.launch {
-                                searchHistoryDataStore.saveRecentSearch(query, MAX_RECENT_SEARCHES)
-                            }
-                        }
                     }
                 }
             }

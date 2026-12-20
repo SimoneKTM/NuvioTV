@@ -17,7 +17,7 @@ import java.security.MessageDigest
 import javax.inject.Inject
 import javax.inject.Singleton
 
-internal const val SEARCH_CACHE_SCHEMA = 1
+internal const val SEARCH_CACHE_SCHEMA = 2
 internal const val SEARCH_CACHE_TTL_MS = 7L * 24L * 60L * 60L * 1000L
 internal const val SEARCH_CACHE_MAX_ENTRIES = 40
 
@@ -29,7 +29,12 @@ internal const val SEARCH_CACHE_MAX_ENTRIES = 40
  */
 @Serializable
 data class CachedSearchSnapshot(
-    val schema: Int = SEARCH_CACHE_SCHEMA,
+    /**
+     * 0 means the field was absent (files written before schema validation):
+     * they are legacy and must be discarded, never treated as the current
+     * schema. Writes always set [SEARCH_CACHE_SCHEMA] explicitly.
+     */
+    val schema: Int = 0,
     val key: String,
     val savedAtMs: Long,
     val intent: SearchIntent? = null,
@@ -82,8 +87,21 @@ internal class SearchResultsCacheStore(
         ): Boolean = size > maxEntries
     }
 
+    private fun List<CatalogRow>.hasRealItems(): Boolean =
+        any { row -> row.items.any { !it.id.startsWith("__placeholder_") } }
+
+    /**
+     * Only complete, ranked searches are reusable. A snapshot without a
+     * resolved TMDB intent used to be restored with the wrong textual order,
+     * so both reads and writes reject it (including files from schema 1).
+     */
+    private fun isUsable(snapshot: CachedSearchSnapshot): Boolean =
+        snapshot.schema == SEARCH_CACHE_SCHEMA &&
+            snapshot.intent?.isResolved == true &&
+            snapshot.rows.hasRealItems()
+
     private fun isFresh(snapshot: CachedSearchSnapshot): Boolean {
-        if (snapshot.schema != SEARCH_CACHE_SCHEMA) return false
+        if (!isUsable(snapshot)) return false
         val age = clock() - snapshot.savedAtMs
         return age in 0 until ttlMs
     }
@@ -131,7 +149,9 @@ internal class SearchResultsCacheStore(
     }
 
     suspend fun put(key: String, intent: SearchIntent?, rows: List<CatalogRow>): Boolean {
+        if (intent?.isResolved != true || !rows.hasRealItems()) return false
         val snapshot = CachedSearchSnapshot(
+            schema = SEARCH_CACHE_SCHEMA,
             key = key,
             savedAtMs = clock(),
             intent = intent,

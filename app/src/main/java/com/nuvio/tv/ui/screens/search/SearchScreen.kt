@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.os.SystemClock
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -154,7 +155,6 @@ import com.nuvio.tv.ui.components.PosterCardStyle
 import com.nuvio.tv.ui.components.rememberShimmerBrush
 import com.nuvio.tv.ui.screens.home.HeroBackdropState
 import com.nuvio.tv.ui.theme.NuvioTheme
-import com.nuvio.tv.ui.util.dpadRepeatThrottle
 import com.nuvio.tv.ui.util.recompositionHighlighter
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
@@ -1224,6 +1224,7 @@ private fun SearchInputField(
     var isVoiceButtonFocused by remember { mutableStateOf(false) }
     var isClearButtonFocused by remember { mutableStateOf(false) }
     var isSearchFieldFocused by remember { mutableStateOf(false) }
+    val fieldScope = rememberCoroutineScope()
     val fieldShape = RoundedCornerShape(NuvioTheme.radii.md)
 
     Row(
@@ -1406,7 +1407,19 @@ private fun SearchInputField(
 
         if (query.isNotEmpty()) {
             IconButton(
-                onClick = { onQueryChanged("") },
+                onClick = {
+                    onQueryChanged("")
+                    // The Clear button leaves the composition with the query:
+                    // put focus back on the search field so it cannot fall back
+                    // to "Scopri" (or be lost outside the input area).
+                    val moved = runCatching { searchFocusRequester.requestFocus() }.isSuccess
+                    if (!moved) {
+                        fieldScope.launch {
+                            repeat(2) { withFrameNanos { } }
+                            runCatching { searchFocusRequester.requestFocus() }
+                        }
+                    }
+                },
                 modifier = Modifier
                     .onFocusChanged { isClearButtonFocused = it.isFocused }
                     .size(NuvioTheme.spacing.xxl)
@@ -1544,6 +1557,9 @@ private fun SingleSearchResultsGrid(
     val itemFocusRequestersByKey = remember { mutableMapOf<String, FocusRequester>() }
     var lastRequestedFocusItemKey by remember { mutableStateOf<String?>(null) }
     var lastFocusedItemIndex by remember { mutableIntStateOf(-1) }
+    val gridScope = rememberCoroutineScope()
+    var gridMoveInFlight by remember { mutableStateOf(false) }
+    val gridLastRepeatAt = remember { longArrayOf(0L) }
 
     val latestOnItemClick by rememberUpdatedState(onItemClick)
     val latestOnItemLongPress by rememberUpdatedState(onItemLongPress)
@@ -1603,13 +1619,180 @@ private fun SingleSearchResultsGrid(
                 (posterCardStyle.width + horizontalSpacing)
             cols.toInt().coerceAtLeast(1)
         }
+
+        // D-pad navigation inside the grid is index based: the focused cell is
+        // always one of [entries], movement is clamped to the last item and the
+        // grid scrolls the target row into view instead of letting geometric
+        // focus search escape to the banner (Clear / Scopri) on fast repeats.
+        val requestGridFocus: (Int) -> Unit = { rawTarget ->
+            val lastIndex = entries.lastIndex
+            if (lastIndex >= 0) {
+                val target = rawTarget.coerceIn(0, lastIndex)
+                val key = entries[target].key()
+                val requester = itemFocusRequestersByKey.getOrPut(key) { FocusRequester() }
+                val layout = gridState.layoutInfo
+                val info = layout.visibleItemsInfo.firstOrNull { it.index == target }
+                val fullyVisible = info != null &&
+                    info.offset.y >= layout.viewportStartOffset &&
+                    info.offset.y + info.size.height <= layout.viewportEndOffset
+                if (fullyVisible) {
+                    runCatching { requester.requestFocus() }
+                } else if (!gridMoveInFlight) {
+                    gridMoveInFlight = true
+                    gridScope.launch {
+                        try {
+                            val cols = columns.coerceAtLeast(1)
+                            var attempts = 0
+                            while (attempts < 3) {
+                                val currentLayout = gridState.layoutInfo
+                                val currentInfo = currentLayout.visibleItemsInfo
+                                    .firstOrNull { it.index == target }
+                                if (currentInfo != null) {
+                                    val top = currentInfo.offset.y
+                                    val bottom = top + currentInfo.size.height
+                                    val start = currentLayout.viewportStartOffset
+                                    val end = currentLayout.viewportEndOffset
+                                    when {
+                                        bottom > end ->
+                                            runCatching {
+                                                gridState.scroll {
+                                                    scrollBy((bottom - end).toFloat())
+                                                }
+                                            }
+                                        top < start ->
+                                            runCatching {
+                                                gridState.scroll {
+                                                    scrollBy((top - start).toFloat())
+                                                }
+                                            }
+                                        else -> break
+                                    }
+                                } else {
+                                    val firstVisible = currentLayout.visibleItemsInfo.firstOrNull()
+                                    val lastVisible = currentLayout.visibleItemsInfo.lastOrNull()
+                                    val firstRow = (firstVisible?.index ?: 0) / cols
+                                    val lastRow = (lastVisible?.index ?: firstRow * cols) / cols
+                                    val targetRow = target / cols
+                                    val rowPitch = ((firstVisible?.size?.height ?: 0) +
+                                        currentLayout.mainAxisItemSpacing).coerceAtLeast(1)
+                                    when {
+                                        targetRow > lastRow ->
+                                            runCatching {
+                                                gridState.scroll {
+                                                    scrollBy(rowPitch.toFloat())
+                                                }
+                                            }
+                                        targetRow < firstRow ->
+                                            runCatching {
+                                                gridState.scroll {
+                                                    scrollBy(-rowPitch.toFloat())
+                                                }
+                                            }
+                                        else ->
+                                            runCatching { gridState.scrollToItem(target) }
+                                    }
+                                }
+                                withFrameNanos { }
+                                attempts++
+                            }
+                            repeat(2) { withFrameNanos { } }
+                            var moved = runCatching { requester.requestFocus() }.isSuccess
+                            if (!moved) {
+                                withFrameNanos { }
+                                moved = runCatching { requester.requestFocus() }.isSuccess
+                            }
+                            if (moved) {
+                                val finalLayout = gridState.layoutInfo
+                                val finalInfo = finalLayout.visibleItemsInfo
+                                    .firstOrNull { it.index == target }
+                                if (finalInfo != null) {
+                                    val top = finalInfo.offset.y
+                                    val bottom = top + finalInfo.size.height
+                                    val start = finalLayout.viewportStartOffset
+                                    val end = finalLayout.viewportEndOffset
+                                    if (bottom > end) {
+                                        runCatching {
+                                            gridState.scroll {
+                                                scrollBy((bottom - end).toFloat())
+                                            }
+                                        }
+                                    } else if (top < start) {
+                                        runCatching {
+                                            gridState.scroll {
+                                                scrollBy((top - start).toFloat())
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } finally {
+                            gridMoveInFlight = false
+                        }
+                    }
+                }
+            }
+        }
+
         LazyVerticalGrid(
             state = gridState,
             columns = GridCells.Fixed(columns),
             modifier = Modifier
                 .fillMaxSize()
                 .focusGroup()
-                .dpadRepeatThrottle()
+                .onPreviewKeyEvent { keyEvent ->
+                    if (!interactive) return@onPreviewKeyEvent false
+                    val native = keyEvent.nativeKeyEvent
+                    if (native.action != KeyEvent.ACTION_DOWN || entries.isEmpty()) {
+                        return@onPreviewKeyEvent false
+                    }
+                    val keyCode = native.keyCode
+                    val isVertical = keyCode == KeyEvent.KEYCODE_DPAD_DOWN ||
+                        keyCode == KeyEvent.KEYCODE_DPAD_UP
+                    val isHorizontal = keyCode == KeyEvent.KEYCODE_DPAD_LEFT ||
+                        keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
+                    if (!isVertical && !isHorizontal) return@onPreviewKeyEvent false
+                    if (native.repeatCount > 0) {
+                        val gateMs = if (isVertical) 80L else 60L
+                        val now = SystemClock.uptimeMillis()
+                        if (now - gridLastRepeatAt[0] < gateMs) return@onPreviewKeyEvent true
+                        gridLastRepeatAt[0] = now
+                    }
+                    val lastIndex = entries.lastIndex
+                    val current = lastFocusedItemIndex
+                        .takeIf { it in 0..lastIndex }
+                        ?: gridState.layoutInfo.visibleItemsInfo
+                            .firstOrNull { it.index in 0..lastIndex }
+                            ?.index
+                        ?: 0
+                    val cols = columns.coerceAtLeast(1)
+                    when (keyCode) {
+                        KeyEvent.KEYCODE_DPAD_DOWN -> {
+                            if (current < lastIndex) {
+                                requestGridFocus((current + cols).coerceAtMost(lastIndex))
+                            }
+                        }
+                        KeyEvent.KEYCODE_DPAD_UP -> {
+                            if (current < cols) {
+                                latestOnFirstRowUpPress()
+                            } else {
+                                requestGridFocus(current - cols)
+                            }
+                        }
+                        KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                            if (current < lastIndex && current % cols != cols - 1) {
+                                requestGridFocus(current + 1)
+                            }
+                        }
+                        KeyEvent.KEYCODE_DPAD_LEFT -> {
+                            if (current % cols == 0) {
+                                latestOnFirstColumnLeftPress()
+                            } else {
+                                requestGridFocus(current - 1)
+                            }
+                        }
+                    }
+                    true
+                }
                 .focusRestorer {
                     if (!interactive) {
                         FocusRequester.Default

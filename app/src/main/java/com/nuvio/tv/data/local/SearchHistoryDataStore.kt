@@ -11,6 +11,37 @@ import kotlinx.coroutines.flow.map
 import javax.inject.Inject
 import javax.inject.Singleton
 
+/**
+ * Adds [query] on top of [current] keeping at most [maxItems] entries.
+ *
+ * Prefix collapsing is deliberately one-way: saving a longer query drops the
+ * shorter prefixes it supersedes ("dex" -> "dextr" removes "dex"), while saving
+ * a shorter query NEVER drops longer history entries ("de" must not delete
+ * "dexter" or "dextr"). Exact case-insensitive duplicates are still replaced.
+ */
+internal fun mergeRecentSearches(
+    current: List<String>,
+    query: String,
+    maxItems: Int
+): List<String> {
+    val normalized = query.trim()
+    val limit = maxItems.coerceAtLeast(1)
+    if (normalized.isEmpty()) return current.take(limit)
+    val cleaned = current.asSequence()
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .distinctBy { it.lowercase() }
+        .toList()
+    return buildList {
+        add(normalized)
+        cleaned.forEach { existing ->
+            val duplicate = existing.equals(normalized, ignoreCase = true)
+            val supersededPrefix = normalized.startsWith(existing, ignoreCase = true)
+            if (!duplicate && !supersededPrefix) add(existing)
+        }
+    }.take(limit)
+}
+
 @Singleton
 class SearchHistoryDataStore @Inject constructor(
     private val factory: ProfileDataStoreFactory,
@@ -39,21 +70,12 @@ class SearchHistoryDataStore @Inject constructor(
         val limit = maxItems.coerceAtLeast(1)
 
         // Read-modify-write inside edit(): DataStore serializes concurrent edits, so
-        // two finished runs can no longer interleave and clone entries. The prefix
-        // collapse runs in both directions — shortening the query ("tokyo re" -> "tokyo")
-        // used to leave both variants listed, which looked like duplicated searches.
+        // two finished runs can no longer interleave and clone entries. Only longer
+        // queries collapse the shorter prefixes they supersede; a short query must
+        // never erase a longer recent search ("de" used to delete "dexter"/"dextr").
         store().edit { prefs ->
             val current = parseRecentSearches(prefs[recentSearchesKey])
-            val updated = buildList {
-                add(normalized)
-                addAll(
-                    current.filterNot { existing ->
-                        existing.equals(normalized, ignoreCase = true) ||
-                            normalized.startsWith(existing, ignoreCase = true) ||
-                            existing.startsWith(normalized, ignoreCase = true)
-                    }
-                )
-            }.take(limit)
+            val updated = mergeRecentSearches(current, normalized, limit)
             prefs[recentSearchesKey] = gson.toJson(updated)
         }
     }
