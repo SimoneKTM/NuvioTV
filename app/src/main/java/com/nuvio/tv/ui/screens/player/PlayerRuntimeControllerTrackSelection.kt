@@ -585,8 +585,8 @@ internal fun PlayerRuntimeController.attachAddonSubtitleViaMediaReload(subtitle:
     player.setMediaSource(
         mediaSourceFactory.createMediaSource(
             context = context,
-            url = currentStreamUrl,
-            headers = currentHeaders,
+            url = currentEffectiveStreamUrl,
+            headers = currentEffectiveStreamHeaders,
             subtitleConfigurations = subtitleConfigurations,
             filename = currentFilename,
             responseHeaders = currentStreamResponseHeaders,

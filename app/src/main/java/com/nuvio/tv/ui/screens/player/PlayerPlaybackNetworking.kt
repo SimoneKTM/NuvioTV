@@ -5,7 +5,13 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import com.nuvio.tv.core.network.IPv4FirstDns
+import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.SecureRandom
@@ -13,6 +19,7 @@ import java.security.cert.X509Certificate
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
+import kotlin.coroutines.resume
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLException
 import javax.net.ssl.TrustManager
@@ -131,6 +138,92 @@ internal object PlayerPlaybackNetworking {
         defaultHeaders: Map<String, String> = emptyMap()
     ): DataSource.Factory {
         return DefaultDataSource.Factory(context, createHttpDataSourceFactory(defaultHeaders))
+    }
+
+    /**
+     * Remote MIME probe used only when EasyProxy rewriting is active and the static
+     * URL/filename inference returned null (e.g. embed pages resolved by the extractor).
+     * Issues a ranged GET (bytes=0-0), follows redirects and tries to derive the MIME
+     * type from the final response Content-Type, the final URL path or the original
+     * target encoded in the `d`/`url` query parameters.
+     */
+    suspend fun probeRemoteMimeType(
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+        timeoutMs: Long = 11_000L
+    ): String? {
+        val rawUrl = url.trim()
+        if (rawUrl.isEmpty()) return null
+        val request = try {
+            val builder = Request.Builder()
+                .url(rawUrl)
+                .get()
+                .header("Range", "bytes=0-0")
+            var hasUserAgent = false
+            headers.forEach { (key, value) ->
+                val trimmedKey = key.trim()
+                val trimmedValue = value.trim()
+                if (trimmedKey.isEmpty() || trimmedValue.isEmpty()) return@forEach
+                if (trimmedKey.equals("Range", ignoreCase = true)) return@forEach
+                if (trimmedKey.equals("User-Agent", ignoreCase = true)) hasUserAgent = true
+                builder.header(trimmedKey, trimmedValue)
+            }
+            if (!hasUserAgent) {
+                builder.header("User-Agent", PlayerMediaSourceFactory.DEFAULT_USER_AGENT)
+            }
+            builder.build()
+        } catch (_: IllegalArgumentException) {
+            return null
+        }
+        val client = playbackHttpClient.newBuilder()
+            .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .writeTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .callTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .build()
+        val call = client.newCall(request)
+        return suspendCancellableCoroutine { continuation ->
+            continuation.invokeOnCancellation {
+                runCatching { call.cancel() }
+            }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (continuation.isActive) continuation.resume(null)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val mime = runCatching {
+                        response.use { res ->
+                            PlayerMediaSourceFactory.normalizeMimeType(res.header("Content-Type"))
+                                ?: inferMimeTypeFromResolvedUrl(res.request.url.toString())
+                                ?: res.request.url.queryParameter("d")
+                                    ?.let { inferMimeTypeFromTargetUrl(it) }
+                                ?: res.request.url.queryParameter("url")
+                                    ?.let { inferMimeTypeFromTargetUrl(it) }
+                        }
+                    }.getOrNull()
+                    if (continuation.isActive) continuation.resume(mime)
+                }
+            })
+        }
+    }
+
+    private fun inferMimeTypeFromResolvedUrl(url: String): String? {
+        return PlayerMediaSourceFactory.inferMimeType(
+            url = url,
+            filename = null,
+            responseHeaders = null
+        )
+    }
+
+    private fun inferMimeTypeFromTargetUrl(targetUrl: String): String? {
+        val normalized = targetUrl.trim()
+        if (normalized.isEmpty()) return null
+        return PlayerMediaSourceFactory.inferMimeType(
+            url = normalized,
+            filename = null,
+            responseHeaders = null
+        )
     }
 
     fun openConnection(

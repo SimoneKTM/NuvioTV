@@ -352,6 +352,18 @@ class PlaybackSettingsViewModel @Inject constructor(
         playerSettingsDataStore.setEnableHttp2(enabled)
     }
 
+    suspend fun setEasyProxyEnabled(enabled: Boolean) {
+        playerSettingsDataStore.setEasyProxyEnabled(enabled)
+    }
+
+    suspend fun setEasyProxyBaseUrl(baseUrl: String) {
+        playerSettingsDataStore.setEasyProxyBaseUrl(baseUrl)
+    }
+
+    suspend fun setEasyProxyPassword(password: String) {
+        playerSettingsDataStore.setEasyProxyPassword(password)
+    }
+
     suspend fun setAllowLargeTargetBuffer(enabled: Boolean) {
         playerSettingsDataStore.setAllowLargeTargetBuffer(enabled)
     }

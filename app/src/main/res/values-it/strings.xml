@@ -3450,4 +3450,23 @@
   <string name="search_mood_country_fr">Francia</string>
   <string name="search_mood_country_de">Germania</string>
   <string name="search_mood_country_es">Spagna</string>
+
+  <!-- EasyProxy settings -->
+  <string name="settings_easy_proxy_title">EasyProxy</string>
+  <string name="settings_easy_proxy_subtitle">Instrada la riproduzione attraverso un server EasyProxy esterno</string>
+  <string name="settings_easy_proxy_enable_title">Usa EasyProxy</string>
+  <string name="settings_easy_proxy_enable_subtitle">Invia URL e header di riproduzione attraverso EasyProxy (extractor, manifest HLS/DASH e flussi)</string>
+  <string name="settings_easy_proxy_url_title">URL server</string>
+  <string name="settings_easy_proxy_url_subtitle">Indirizzo EasyProxy raggiungibile dal dispositivo (es. http://10.0.2.2:7860 sull\'emulatore)</string>
+  <string name="settings_easy_proxy_password_title">Password API</string>
+  <string name="settings_easy_proxy_password_subtitle">Facoltativa; deve corrispondere ad API_PASSWORD sul server EasyProxy</string>
+  <string name="settings_easy_proxy_password_not_set">Non impostata</string>
+  <string name="settings_easy_proxy_url_dialog_title">URL server EasyProxy</string>
+  <string name="settings_easy_proxy_url_dialog_subtitle">Inserisci l\'indirizzo http(s) del tuo server EasyProxy.</string>
+  <string name="settings_easy_proxy_url_hint">http://10.0.2.2:7860</string>
+  <string name="settings_easy_proxy_url_invalid">Inserisci un indirizzo http:// o https:// valido.</string>
+  <string name="settings_easy_proxy_url_reset">Reimposta</string>
+  <string name="settings_easy_proxy_password_dialog_title">Password API EasyProxy</string>
+  <string name="settings_easy_proxy_password_dialog_subtitle">Facoltativa. Lascia vuoto se il server non ha API_PASSWORD.</string>
+  <string name="settings_easy_proxy_password_hint">Nessuna password</string>
 </resources>

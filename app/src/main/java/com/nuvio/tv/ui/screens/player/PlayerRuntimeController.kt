@@ -203,6 +203,9 @@ class PlayerRuntimeController(
     internal var currentStreamResponseHeaders: Map<String, String> = emptyMap()
     internal var currentStreamMimeType: String?
     internal var currentHeaders: Map<String, String>
+    internal var currentEffectiveStreamUrl: String
+    internal var currentEffectiveStreamHeaders: Map<String, String>
+    internal var currentEffectiveStreamRewritten: Boolean = false
 
     init {
         val (cleanInitialUrl, mergedInitialHeaders) = PlayerMediaSourceFactory.extractUserInfoAuth(
@@ -216,6 +219,8 @@ class PlayerRuntimeController(
             responseHeaders = currentStreamResponseHeaders
         )
         currentHeaders = mergedInitialHeaders
+        currentEffectiveStreamUrl = cleanInitialUrl
+        currentEffectiveStreamHeaders = mergedInitialHeaders
     }
 
     fun getCurrentStreamUrl(): String = currentStreamUrl

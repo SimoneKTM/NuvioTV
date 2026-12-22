@@ -146,6 +146,8 @@ fun PlaybackSettingsContent(
     var showPlayerPreferenceDialog by remember { mutableStateOf(false) }
     var showInternalPlayerEngineDialog by remember { mutableStateOf(false) }
     var showP2pConsentDialog by remember { mutableStateOf(false) }
+    var showEasyProxyUrlDialog by remember { mutableStateOf(false) }
+    var showEasyProxyPasswordDialog by remember { mutableStateOf(false) }
 
     fun dismissAllDialogs() {
         showLanguageDialog = false
@@ -169,6 +171,8 @@ fun PlaybackSettingsContent(
         showPlayerPreferenceDialog = false
         showInternalPlayerEngineDialog = false
         showP2pConsentDialog = false
+        showEasyProxyUrlDialog = false
+        showEasyProxyPasswordDialog = false
     }
 
     fun openDialog(setter: () -> Unit) {
@@ -219,6 +223,11 @@ fun PlaybackSettingsContent(
                 onShowStreamRegexDialog = { openDialog { showStreamRegexDialog = true } },
                 onShowNextEpisodeThresholdModeDialog = { openDialog { showNextEpisodeThresholdModeDialog = true } },
                 onShowReuseLastLinkCacheDialog = { openDialog { showReuseLastLinkCacheDialog = true } },
+                onShowEasyProxyUrlDialog = { openDialog { showEasyProxyUrlDialog = true } },
+                onShowEasyProxyPasswordDialog = { openDialog { showEasyProxyPasswordDialog = true } },
+                onSetEasyProxyEnabled = { enabled ->
+                    coroutineScope.launch { viewModel.setEasyProxyEnabled(enabled) }
+                },
                 onSetStreamAutoPlayNextEpisodeEnabled = { enabled ->
                     coroutineScope.launch { viewModel.setStreamAutoPlayNextEpisodeEnabled(enabled) }
                 },
@@ -490,6 +499,8 @@ fun PlaybackSettingsContent(
         showStreamRegexDialog = showStreamRegexDialog,
         showNextEpisodeThresholdModeDialog = showNextEpisodeThresholdModeDialog,
         showReuseLastLinkCacheDialog = showReuseLastLinkCacheDialog,
+        showEasyProxyUrlDialog = showEasyProxyUrlDialog,
+        showEasyProxyPasswordDialog = showEasyProxyPasswordDialog,
         onSetPlayerPreference = { preference ->
             coroutineScope.launch { viewModel.setPlayerPreference(preference) }
         },
@@ -569,7 +580,15 @@ fun PlaybackSettingsContent(
         onDismissStreamAutoPlayAddonSelectionDialog = ::dismissAllDialogs,
         onDismissStreamAutoPlayPluginSelectionDialog = ::dismissAllDialogs,
         onDismissNextEpisodeThresholdModeDialog = ::dismissAllDialogs,
-        onDismissReuseLastLinkCacheDialog = ::dismissAllDialogs
+        onDismissReuseLastLinkCacheDialog = ::dismissAllDialogs,
+        onSetEasyProxyBaseUrl = { url ->
+            coroutineScope.launch { viewModel.setEasyProxyBaseUrl(url) }
+        },
+        onSetEasyProxyPassword = { password ->
+            coroutineScope.launch { viewModel.setEasyProxyPassword(password) }
+        },
+        onDismissEasyProxyUrlDialog = ::dismissAllDialogs,
+        onDismissEasyProxyPasswordDialog = ::dismissAllDialogs
     )
 
     if (showP2pConsentDialog) {
@@ -593,14 +612,15 @@ internal fun ToggleSettingsItem(
     onFocused: () -> Unit = {},
     enabled: Boolean = true,
     titleTrailingIcon: ImageVector? = null,
-    titleTrailingIconTint: Color = NuvioTheme.colors.TextPrimary
+    titleTrailingIconTint: Color = NuvioTheme.colors.TextPrimary,
+    modifier: Modifier = Modifier
 ) {
     var isFocused by remember { mutableStateOf(false) }
     val contentAlpha = if (enabled) 1f else 0.4f
 
     Card(
         onClick = { if (enabled) onCheckedChange(!isChecked) },
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .onFocusChanged { state ->
                 val nowFocused = state.isFocused

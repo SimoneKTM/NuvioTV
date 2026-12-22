@@ -67,6 +67,8 @@ import com.nuvio.tv.core.player.BitrateAwareLoadControl
 import com.nuvio.tv.core.player.DolbyVisionConversionConfig
 import com.nuvio.tv.core.player.DolbyVisionConversionStats
 import com.nuvio.tv.core.player.DolbyVisionExtractorsFactory
+import com.nuvio.tv.core.network.EasyProxyConfig
+import com.nuvio.tv.core.network.EasyProxyUrlRewriter
 import com.nuvio.tv.core.player.DoviBridge
 import com.nuvio.tv.core.player.LastPlaybackDiagnostics
 import com.nuvio.tv.core.tracking.TrackingScrobbleAction
@@ -116,12 +118,26 @@ private suspend fun PlayerRuntimeController.resolveCurrentStreamMimeType(
         )
         return
     }
-    currentStreamMimeType = PlayerMediaSourceFactory.probeMimeType(
+    val staticMime = PlayerMediaSourceFactory.probeMimeType(
         url = url,
         headers = headers,
         filename = currentFilename,
         responseHeaders = currentStreamResponseHeaders
     )
+    val resolvedMime = if (staticMime == null && currentEffectiveStreamRewritten) {
+        val probed = PlayerPlaybackNetworking.probeRemoteMimeType(
+            url = currentEffectiveStreamUrl,
+            headers = currentEffectiveStreamHeaders
+        )
+        Log.d(
+            PlayerRuntimeController.TAG,
+            "EasyProxy remote MIME probe host=${currentEffectiveStreamUrl.safeHost()} result=${probed ?: "unknown"}"
+        )
+        probed
+    } else {
+        staticMime
+    }
+    currentStreamMimeType = resolvedMime
     Log.d(
         PlayerRuntimeController.TAG,
         "Resolved stream mimeType=${currentStreamMimeType ?: "unknown"} for url=$url"
@@ -159,6 +175,11 @@ internal fun PlayerRuntimeController.initializePlayer(
         _uiState.update { it.copy(error = context.getString(R.string.player_error_no_stream_url), showLoadingOverlay = false) }
         return
     }
+    // Keep the effective URL/headers in sync with the incoming stream before the
+    // async initialization applies any EasyProxy rewrite.
+    currentEffectiveStreamUrl = url
+    currentEffectiveStreamHeaders = headers
+    currentEffectiveStreamRewritten = false
 
     scope.launch {
         try {
@@ -254,6 +275,26 @@ internal fun PlayerRuntimeController.initializePlayer(
                 message = context.getString(R.string.player_loading_detecting_format)
             )
 
+            val easyProxyResult = EasyProxyUrlRewriter.rewrite(
+                url = url,
+                headers = headers,
+                config = EasyProxyConfig(
+                    enabled = playerSettings.easyProxyEnabled,
+                    baseUrl = playerSettings.easyProxyBaseUrl,
+                    password = playerSettings.easyProxyPassword
+                )
+            )
+            currentEffectiveStreamUrl = easyProxyResult.url
+            currentEffectiveStreamHeaders = easyProxyResult.headers
+            currentEffectiveStreamRewritten = easyProxyResult.rewritten
+            if (easyProxyResult.rewritten) {
+                Log.i(
+                    PlayerRuntimeController.TAG,
+                    "EasyProxy: route=${easyProxyResult.endpoint} host=${url.safeHost()} " +
+                        "proxyHost=${easyProxyResult.url.safeHost()}"
+                )
+            }
+
             resolveCurrentStreamMimeType(
                 url = url,
                 headers = headers
@@ -261,8 +302,8 @@ internal fun PlayerRuntimeController.initializePlayer(
 
             val afrJob = async {
                 runAfrPreflightIfEnabled(
-                    url = url,
-                    headers = headers,
+                    url = currentEffectiveStreamUrl,
+                    headers = currentEffectiveStreamHeaders,
                     frameRateMatchingMode = playerSettings.frameRateMatchingMode,
                     resolutionMatchingEnabled = playerSettings.resolutionMatchingEnabled,
                     mimeType = currentStreamMimeType
@@ -286,7 +327,11 @@ internal fun PlayerRuntimeController.initializePlayer(
                         phase = "mpv_buffering",
                         message = context.getString(R.string.player_loading_buffering)
                     )
-                    initializeMpvPlayer(url = url, headers = headers, allowEngineFailover = allowEngineFailover)
+                    initializeMpvPlayer(
+                        url = currentEffectiveStreamUrl,
+                        headers = currentEffectiveStreamHeaders,
+                        allowEngineFailover = allowEngineFailover
+                    )
                     fetchAddonSubtitles()
                 } finally {
                     mpvInitializationInProgress = false
@@ -356,7 +401,7 @@ internal fun PlayerRuntimeController.initializePlayer(
             // DV7 to DV8.1 libdovi probe — only runs when the effective mode requests it.
             val dv7ToDv81SettingActive = effectiveDv7Mode == Dv7HandlingMode.DV81_LIBDOVI
             val dv7ToDv81Probe = if (dv7ToDv81SettingActive) {
-                DoviBridge.probeRealtimeConversionSupport(url)
+                DoviBridge.probeRealtimeConversionSupport(currentEffectiveStreamUrl)
             } else {
                 val reason = when (effectiveDv7Mode) {
                     Dv7HandlingMode.HDR10_BASE_LAYER -> "hdr10-base-layer-mode"
@@ -895,7 +940,7 @@ internal fun PlayerRuntimeController.initializePlayer(
                     extractorsFactory = effectiveExtractorsFactory,
                     subtitleParserFactory = null
                 )
-                val playerDataSourceFactory = PlayerPlaybackNetworking.createDataSourceFactory(context, headers)
+                val playerDataSourceFactory = PlayerPlaybackNetworking.createDataSourceFactory(context, currentEffectiveStreamHeaders)
                 ExoPlayer.Builder(context)
                     .setBandwidthMeter(bandwidthMeter)
                     .setTrackSelector(trackSelector!!)
@@ -911,7 +956,7 @@ internal fun PlayerRuntimeController.initializePlayer(
             delay(PLAYER_REBUILD_SETTLE_DELAY_MS)
 
             _exoPlayer = if (useLibass) {
-                val playerDataSourceFactory = PlayerPlaybackNetworking.createDataSourceFactory(context, headers)
+                val playerDataSourceFactory = PlayerPlaybackNetworking.createDataSourceFactory(context, currentEffectiveStreamHeaders)
                 ExoPlayer.Builder(context)
                     .setBandwidthMeter(bandwidthMeter)
                     .setLoadControl(loadControl)
@@ -979,8 +1024,8 @@ internal fun PlayerRuntimeController.initializePlayer(
                 )
                 val initialMediaSource = mediaSourceFactory.createMediaSource(
                     context = context,
-                    url = url,
-                    headers = headers,
+                    url = currentEffectiveStreamUrl,
+                    headers = currentEffectiveStreamHeaders,
                     subtitleConfigurations = startupSubtitleConfigurations,
                     filename = currentFilename,
                     responseHeaders = currentStreamResponseHeaders,

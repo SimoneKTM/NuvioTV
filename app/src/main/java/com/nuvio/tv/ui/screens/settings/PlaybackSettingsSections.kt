@@ -60,6 +60,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.res.stringResource
 import com.nuvio.tv.R
+import com.nuvio.tv.core.network.EasyProxyConfig
 import com.nuvio.tv.core.player.DisplayCapabilities
 import androidx.tv.material3.Border
 import androidx.tv.material3.Card
@@ -95,6 +96,7 @@ private enum class PlaybackSection {
     P2P,
     BUFFER_NETWORK,
     VPN,
+    EASY_PROXY,
     DIAGNOSTICS
 }
 
@@ -204,7 +206,10 @@ internal fun PlaybackSettingsSections(
     onSetVodCacheSizeMb: (Int) -> Unit,
     onResetBufferSettingsToDefaults: () -> Unit,
     onSetEnableHttp2: (Boolean) -> Unit,
-    onResetNetworkSettingsToDefaults: () -> Unit
+    onResetNetworkSettingsToDefaults: () -> Unit,
+    onShowEasyProxyUrlDialog: () -> Unit,
+    onShowEasyProxyPasswordDialog: () -> Unit,
+    onSetEasyProxyEnabled: (Boolean) -> Unit
 ) {
     var generalExpanded by rememberSaveable { mutableStateOf(false) }
     var afrExpanded by rememberSaveable { mutableStateOf(false) }
@@ -215,6 +220,7 @@ internal fun PlaybackSettingsSections(
     var p2pExpanded by rememberSaveable { mutableStateOf(false) }
     var bufferAndNetworkExpanded by rememberSaveable { mutableStateOf(false) }
     var vpnExpanded by rememberSaveable { mutableStateOf(false) }
+    var easyProxyExpanded by rememberSaveable { mutableStateOf(false) }
 
     val defaultGeneralHeaderFocus = remember { FocusRequester() }
     val afrHeaderFocus = remember { FocusRequester() }
@@ -225,6 +231,7 @@ internal fun PlaybackSettingsSections(
     val p2pHeaderFocus = remember { FocusRequester() }
     val bufferAndNetworkHeaderFocus = remember { FocusRequester() }
     val vpnHeaderFocus = remember { FocusRequester() }
+    val easyProxyHeaderFocus = remember { FocusRequester() }
     val generalHeaderFocus = initialFocusRequester ?: defaultGeneralHeaderFocus
 
     var focusedSection by remember { mutableStateOf<PlaybackSection?>(null) }
@@ -295,6 +302,15 @@ internal fun PlaybackSettingsSections(
     val strSectionSubtitlesDesc = stringResource(R.string.playback_section_subtitles_desc)
     val strSectionBufferNetwork = stringResource(R.string.playback_section_buffer_network)
     val strSectionBufferNetworkDesc = stringResource(R.string.playback_section_buffer_network_desc)
+    val strSectionEasyProxy = stringResource(R.string.settings_easy_proxy_title)
+    val strSectionEasyProxyDesc = stringResource(R.string.settings_easy_proxy_subtitle)
+    val strEasyProxyEnableTitle = stringResource(R.string.settings_easy_proxy_enable_title)
+    val strEasyProxyEnableSub = stringResource(R.string.settings_easy_proxy_enable_subtitle)
+    val strEasyProxyUrlTitle = stringResource(R.string.settings_easy_proxy_url_title)
+    val strEasyProxyUrlSub = stringResource(R.string.settings_easy_proxy_url_subtitle)
+    val strEasyProxyPasswordTitle = stringResource(R.string.settings_easy_proxy_password_title)
+    val strEasyProxyPasswordSub = stringResource(R.string.settings_easy_proxy_password_subtitle)
+    val strEasyProxyPasswordNotSet = stringResource(R.string.settings_easy_proxy_password_not_set)
     val strSectionP2p = stringResource(R.string.settings_p2p_title)
     val strSectionP2pDesc = stringResource(R.string.settings_p2p_subtitle)
     val strHideTorrentStats = stringResource(R.string.settings_p2p_hide_stats_title)
@@ -331,6 +347,11 @@ internal fun PlaybackSettingsSections(
     LaunchedEffect(vpnExpanded, focusedSection) {
         if (!vpnExpanded && focusedSection == PlaybackSection.VPN) {
             vpnHeaderFocus.requestFocus()
+        }
+    }
+    LaunchedEffect(easyProxyExpanded, focusedSection) {
+        if (!easyProxyExpanded && focusedSection == PlaybackSection.EASY_PROXY) {
+            easyProxyHeaderFocus.requestFocus()
         }
     }
     LaunchedEffect(autoSkipExpanded, focusedSection) {
@@ -843,6 +864,49 @@ internal fun PlaybackSettingsSections(
             }
         }
 
+        playbackCollapsibleSection(
+            keyPrefix = "easy_proxy",
+            title = strSectionEasyProxy,
+            description = strSectionEasyProxyDesc,
+            expanded = easyProxyExpanded,
+            onToggle = { easyProxyExpanded = !easyProxyExpanded },
+            focusRequester = easyProxyHeaderFocus,
+            onHeaderFocused = { focusedSection = PlaybackSection.EASY_PROXY },
+            icon = Icons.Default.SwapHoriz
+        ) {
+            item(key = "easy_proxy_enable") {
+                SettingsToggleRow(
+                    title = strEasyProxyEnableTitle,
+                    subtitle = strEasyProxyEnableSub,
+                    checked = playerSettings.easyProxyEnabled,
+                    onToggle = { onSetEasyProxyEnabled(!playerSettings.easyProxyEnabled) },
+                    onFocused = { focusedSection = PlaybackSection.EASY_PROXY }
+                )
+            }
+            item(key = "easy_proxy_base_url") {
+                SettingsActionRow(
+                    title = strEasyProxyUrlTitle,
+                    subtitle = strEasyProxyUrlSub,
+                    value = playerSettings.easyProxyBaseUrl.ifBlank { EasyProxyConfig.DEFAULT_BASE_URL },
+                    onClick = onShowEasyProxyUrlDialog,
+                    onFocused = { focusedSection = PlaybackSection.EASY_PROXY }
+                )
+            }
+            item(key = "easy_proxy_password") {
+                SettingsActionRow(
+                    title = strEasyProxyPasswordTitle,
+                    subtitle = strEasyProxyPasswordSub,
+                    value = if (playerSettings.easyProxyPassword.isEmpty()) {
+                        strEasyProxyPasswordNotSet
+                    } else {
+                        "••••••••"
+                    },
+                    onClick = onShowEasyProxyPasswordDialog,
+                    onFocused = { focusedSection = PlaybackSection.EASY_PROXY }
+                )
+            }
+        }
+
     }
         SettingsVerticalScrollIndicators(state = playbackListState)
     }
@@ -1127,6 +1191,8 @@ internal fun PlaybackSettingsDialogsHost(
     showStreamRegexDialog: Boolean,
     showNextEpisodeThresholdModeDialog: Boolean,
     showReuseLastLinkCacheDialog: Boolean,
+    showEasyProxyUrlDialog: Boolean,
+    showEasyProxyPasswordDialog: Boolean,
     onSetPlayerPreference: (PlayerPreference) -> Unit,
     onDismissPlayerPreferenceDialog: () -> Unit,
     onSetInternalPlayerEngine: (InternalPlayerEngine) -> Unit,
@@ -1166,7 +1232,11 @@ internal fun PlaybackSettingsDialogsHost(
     onDismissStreamAutoPlayAddonSelectionDialog: () -> Unit,
     onDismissStreamAutoPlayPluginSelectionDialog: () -> Unit,
     onDismissNextEpisodeThresholdModeDialog: () -> Unit,
-    onDismissReuseLastLinkCacheDialog: () -> Unit
+    onDismissReuseLastLinkCacheDialog: () -> Unit,
+    onSetEasyProxyBaseUrl: (String) -> Unit,
+    onSetEasyProxyPassword: (String) -> Unit,
+    onDismissEasyProxyUrlDialog: () -> Unit,
+    onDismissEasyProxyPasswordDialog: () -> Unit
 ) {
     if (showPlayerPreferenceDialog) {
         PlayerPreferenceDialog(
@@ -1262,6 +1332,28 @@ internal fun PlaybackSettingsDialogsHost(
         onDismissNextEpisodeThresholdModeDialog = onDismissNextEpisodeThresholdModeDialog,
         onDismissReuseLastLinkCacheDialog = onDismissReuseLastLinkCacheDialog
     )
+
+    if (showEasyProxyUrlDialog) {
+        EasyProxyBaseUrlDialog(
+            initialUrl = playerSettings.easyProxyBaseUrl,
+            onSave = { url ->
+                onSetEasyProxyBaseUrl(url)
+                onDismissEasyProxyUrlDialog()
+            },
+            onDismiss = onDismissEasyProxyUrlDialog
+        )
+    }
+
+    if (showEasyProxyPasswordDialog) {
+        EasyProxyPasswordDialog(
+            initialPassword = playerSettings.easyProxyPassword,
+            onSave = { password ->
+                onSetEasyProxyPassword(password)
+                onDismissEasyProxyPasswordDialog()
+            },
+            onDismiss = onDismissEasyProxyPasswordDialog
+        )
+    }
 }
 
 @Composable

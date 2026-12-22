@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.core.player.LastPlaybackDiagnostics
+import com.nuvio.tv.core.network.EasyProxyConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -301,7 +302,11 @@ data class PlayerSettings(
     val enableBufferLogs: Boolean = false,
     val resizeMode: Int = 0,
     // Nuvio ExoPlayer Performance Mode
-    val nuvioPerformanceModeEnabled: Boolean = DEFAULT_NUVIO_PERFORMANCE_MODE_ENABLED
+    val nuvioPerformanceModeEnabled: Boolean = DEFAULT_NUVIO_PERFORMANCE_MODE_ENABLED,
+    // EasyProxy
+    val easyProxyEnabled: Boolean = DEFAULT_EASY_PROXY_ENABLED,
+    val easyProxyBaseUrl: String = EasyProxyConfig.DEFAULT_BASE_URL,
+    val easyProxyPassword: String = ""
 ) {
     companion object {
         const val DEFAULT_STILL_WATCHING_EPISODE_THRESHOLD = 3
@@ -342,6 +347,7 @@ data class PlayerSettings(
         const val MAX_PARALLEL_CHUNK_SIZE_KB = 128 * 1024
         const val DEFAULT_ENABLE_HTTP2 = false
         const val DEFAULT_NUVIO_PERFORMANCE_MODE_ENABLED = false
+        const val DEFAULT_EASY_PROXY_ENABLED = false
     }
 }
 
@@ -544,6 +550,9 @@ class PlayerSettingsDataStore @Inject constructor(
     private val parallelChunkSizeMbKey = intPreferencesKey("parallel_chunk_size_mb")
     private val parallelChunkSizeKbKey = intPreferencesKey("parallel_chunk_size_kb")
     private val enableHttp2Key = booleanPreferencesKey("enable_http2")
+    private val easyProxyEnabledKey = booleanPreferencesKey("easy_proxy_enabled")
+    private val easyProxyBaseUrlKey = stringPreferencesKey("easy_proxy_base_url")
+    private val easyProxyPasswordKey = stringPreferencesKey("easy_proxy_password")
     private val lastPlaybackDiagnosticsKey = stringPreferencesKey("last_playback_diagnostics_json")
 
     private val enableBufferLogsKey = booleanPreferencesKey("enable_buffer_logs")
@@ -954,6 +963,9 @@ class PlayerSettingsDataStore @Inject constructor(
                 enableBufferLogs = prefs[enableBufferLogsKey] ?: false,
                 resizeMode = (prefs[resizeModeKey] ?: 0).coerceIn(0, 4),
                 enableHttp2 = prefs[enableHttp2Key] ?: PlayerSettings.DEFAULT_ENABLE_HTTP2,
+                easyProxyEnabled = prefs[easyProxyEnabledKey] ?: PlayerSettings.DEFAULT_EASY_PROXY_ENABLED,
+                easyProxyBaseUrl = prefs[easyProxyBaseUrlKey] ?: EasyProxyConfig.DEFAULT_BASE_URL,
+                easyProxyPassword = prefs[easyProxyPasswordKey] ?: "",
                 nuvioPerformanceModeEnabled = (prefs[nuvioPerformanceModeEnabledKey] ?: PlayerSettings.DEFAULT_NUVIO_PERFORMANCE_MODE_ENABLED) &&
                         android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O,
                 subtitleStyle = SubtitleStyleSettings(
@@ -1500,11 +1512,26 @@ class PlayerSettingsDataStore @Inject constructor(
             prefs[parallelChunkSizeKbKey] = PlayerSettings.DEFAULT_PARALLEL_CHUNK_SIZE_KB
             prefs.remove(parallelChunkSizeMbKey)
             prefs[enableHttp2Key] = PlayerSettings.DEFAULT_ENABLE_HTTP2
+            prefs[easyProxyEnabledKey] = PlayerSettings.DEFAULT_EASY_PROXY_ENABLED
+            prefs[easyProxyBaseUrlKey] = EasyProxyConfig.DEFAULT_BASE_URL
+            prefs[easyProxyPasswordKey] = ""
         }
     }
 
     suspend fun setEnableHttp2(enabled: Boolean) {
         store().edit { it[enableHttp2Key] = enabled }
+    }
+
+    suspend fun setEasyProxyEnabled(enabled: Boolean) {
+        store().edit { it[easyProxyEnabledKey] = enabled }
+    }
+
+    suspend fun setEasyProxyBaseUrl(baseUrl: String) {
+        store().edit { it[easyProxyBaseUrlKey] = baseUrl.trim() }
+    }
+
+    suspend fun setEasyProxyPassword(password: String) {
+        store().edit { it[easyProxyPasswordKey] = password.trim() }
     }
 
     suspend fun setVodCacheEnabled(enabled: Boolean) { store().edit { it[vodCacheEnabledKey] = enabled } }
