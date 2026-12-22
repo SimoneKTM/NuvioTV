@@ -153,6 +153,7 @@ fun LayoutSettingsContent(
     var showCwSortModeDialog by rememberSaveable { mutableStateOf(false) }
     var showStreamBadgePositionDialog by rememberSaveable { mutableStateOf(false) }
 
+    val defaultFluidModeFocus = remember { FocusRequester() }
     val defaultHomeLayoutHeaderFocus = remember { FocusRequester() }
     val homeContentHeaderFocus = remember { FocusRequester() }
     val animeContentHeaderFocus = remember { FocusRequester() }
@@ -161,7 +162,8 @@ fun LayoutSettingsContent(
     val continueWatchingHeaderFocus = remember { FocusRequester() }
     val focusedPosterHeaderFocus = remember { FocusRequester() }
     val posterCardStyleHeaderFocus = remember { FocusRequester() }
-    val homeLayoutHeaderFocus = initialFocusRequester ?: defaultHomeLayoutHeaderFocus
+    val fluidModeFocus = initialFocusRequester ?: defaultFluidModeFocus
+    val homeLayoutHeaderFocus = defaultHomeLayoutHeaderFocus
 
     var focusedSection by remember { mutableStateOf<LayoutSettingsSection?>(null) }
 
@@ -245,7 +247,9 @@ fun LayoutSettingsContent(
                             viewModel.onEvent(
                                 LayoutSettingsEvent.SetFluidModeEnabled(!uiState.fluidModeEnabled)
                             )
-                        }
+                        },
+                        modifier = Modifier.focusRequester(fluidModeFocus),
+                        onFocused = { focusedSection = null }
                     )
                 }
             }

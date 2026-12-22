@@ -36,6 +36,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -44,6 +45,9 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
@@ -94,6 +98,8 @@ fun ExtraAddonManagerScreen(
     val surfaceFocusRequester = remember { FocusRequester() }
     val textFieldFocusRequester = remember { FocusRequester() }
     val installButtonFocusRequester = remember { FocusRequester() }
+    val reorderFocusRequester = remember { FocusRequester() }
+    var restoreReorderFocus by rememberSaveable { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
     val defaultRefreshSubtitle = stringResource(R.string.extra_settings_update_subtitle)
@@ -122,15 +128,28 @@ fun ExtraAddonManagerScreen(
 
     LaunchedEffect(isEditing) {
         if (isEditing) {
+            restoreReorderFocus = false
             textFieldFocusRequester.requestFocus()
             keyboardController?.show()
         }
     }
 
     val requestInputBarFocus = {
+        val returnToReorder = restoreReorderFocus
         coroutineScope.launch {
             repeat(2) { withFrameNanos { } }
-            runCatching { surfaceFocusRequester.requestFocus() }
+            val requester = if (returnToReorder) reorderFocusRequester else surfaceFocusRequester
+            var focused = false
+            for (attempt in 0 until 6) {
+                if (runCatching { requester.requestFocus() }.getOrDefault(false)) {
+                    focused = true
+                    break
+                }
+                withFrameNanos { }
+            }
+            if (!focused && returnToReorder) {
+                runCatching { surfaceFocusRequester.requestFocus() }
+            }
         }
     }
 
@@ -160,7 +179,16 @@ fun ExtraAddonManagerScreen(
         onDispose { viewModel.stopQrMode() }
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .onPreviewKeyEvent { event ->
+                if (event.type == KeyEventType.KeyDown && restoreReorderFocus) {
+                    restoreReorderFocus = false
+                }
+                false
+            }
+    ) {
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize(),
@@ -342,8 +370,12 @@ fun ExtraAddonManagerScreen(
                         SettingsActionRow(
                             title = stringResource(R.string.extra_settings_reorder_title),
                             subtitle = stringResource(R.string.extra_settings_reorder_subtitle),
-                            onClick = onNavigateToReorder,
-                            leadingIcon = Icons.Default.Reorder
+                            onClick = {
+                                restoreReorderFocus = true
+                                onNavigateToReorder()
+                            },
+                            leadingIcon = Icons.Default.Reorder,
+                            modifier = Modifier.focusRequester(reorderFocusRequester)
                         )
                     }
                 }
@@ -355,7 +387,10 @@ fun ExtraAddonManagerScreen(
                         SettingsActionRow(
                             title = stringResource(R.string.extra_settings_manage_phone_title),
                             subtitle = stringResource(R.string.extra_settings_manage_phone_subtitle),
-                            onClick = viewModel::startQrMode,
+                            onClick = {
+                                restoreReorderFocus = false
+                                viewModel.startQrMode()
+                            },
                             leadingIcon = Icons.Default.QrCode2
                         )
                     }

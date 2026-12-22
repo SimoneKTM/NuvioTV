@@ -33,6 +33,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -97,6 +98,17 @@ fun DebridSettingsContent(
     var showPrepareCountDialog by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val activeResolverProvider = uiState.activeResolverProvider
+    val hasCloudLibraryProvider = uiState.hasCloudLibraryProvider
+
+    // Se il primo toggle è disabilitato (nessun provider cloud configurato),
+    // il focus d'ingresso va sulla prima riga sempre focalizzabile (provider).
+    LaunchedEffect(initialFocusRequester, hasCloudLibraryProvider) {
+        val requester = initialFocusRequester ?: return@LaunchedEffect
+        repeat(3) {
+            if (runCatching { requester.requestFocus() }.getOrDefault(false)) return@LaunchedEffect
+            withFrameNanos { }
+        }
+    }
 
     LaunchedEffect(uiState.serverError) {
         val error = uiState.serverError ?: return@LaunchedEffect
@@ -137,13 +149,13 @@ fun DebridSettingsContent(
                             modifier = Modifier
                                 .padding(top = NuvioTheme.spacing.xxs)
                                 .then(
-                                    if (initialFocusRequester != null) {
+                                    if (initialFocusRequester != null && hasCloudLibraryProvider) {
                                         Modifier.focusRequester(initialFocusRequester)
                                     } else {
                                         Modifier
                                     }
                                 ),
-                            enabled = uiState.hasCloudLibraryProvider
+                            enabled = hasCloudLibraryProvider
                         )
                     }
 
@@ -179,7 +191,7 @@ fun DebridSettingsContent(
                         DebridSectionLabel(text = stringResource(R.string.debrid_section_account))
                     }
 
-                    DebridProviders.visible().forEach { provider ->
+                    DebridProviders.visible().forEachIndexed { index, provider ->
                         item(key = "debrid_${provider.id}_api_key") {
                             SettingsActionRow(
                                 title = provider.displayName,
@@ -199,6 +211,15 @@ fun DebridSettingsContent(
                                         DebridProviderAuthMethod.DeviceCode -> activeDeviceAuthDialog = provider.id
                                         DebridProviderAuthMethod.ApiKey -> activeApiKeyDialog = provider.id
                                     }
+                                },
+                                modifier = if (
+                                    index == 0 &&
+                                    initialFocusRequester != null &&
+                                    !hasCloudLibraryProvider
+                                ) {
+                                    Modifier.focusRequester(initialFocusRequester)
+                                } else {
+                                    Modifier
                                 },
                                 enabled = true
                             )

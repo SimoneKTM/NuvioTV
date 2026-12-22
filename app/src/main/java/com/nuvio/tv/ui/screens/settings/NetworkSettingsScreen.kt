@@ -168,7 +168,8 @@ private suspend fun fetchFastComUrls(context: android.content.Context): List<Str
 fun AdvancedSettingsContent(
     initialFocusRequester: FocusRequester? = null,
     viewModel: AdvancedSettingsViewModel = hiltViewModel(),
-    experienceModeViewModel: ExperienceModeSettingsViewModel = hiltViewModel()
+    experienceModeViewModel: ExperienceModeSettingsViewModel = hiltViewModel(),
+    onExperienceModeChangeConfirmed: () -> Unit = {}
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -771,7 +772,10 @@ fun AdvancedSettingsContent(
     if (showExperienceModeConfirmation) {
         ExperienceModeConfirmationDialog(
             targetMode = ExperienceMode.ESSENTIAL,
-            onConfirm = { experienceModeViewModel.setMode(ExperienceMode.ESSENTIAL) },
+            onConfirm = {
+                experienceModeViewModel.setMode(ExperienceMode.ESSENTIAL)
+                onExperienceModeChangeConfirmed()
+            },
             onDismiss = { showExperienceModeConfirmation = false }
         )
     }

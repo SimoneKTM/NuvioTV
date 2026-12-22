@@ -13,11 +13,13 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VideoSettings
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -56,6 +58,16 @@ fun EssentialPlaybackSettingsContent(
         )
 
     val listState = rememberLazyListState()
+
+    // La prima riga è focalizzabile solo dopo il caricamento delle impostazioni:
+    // riproviamo finché non è disponibile per evitare che il focus fuoriesca.
+    LaunchedEffect(initialFocusRequester, settings != null) {
+        val requester = initialFocusRequester ?: return@LaunchedEffect
+        repeat(20) {
+            if (runCatching { requester.requestFocus() }.getOrDefault(false)) return@LaunchedEffect
+            withFrameNanos { }
+        }
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
         LazyColumn(

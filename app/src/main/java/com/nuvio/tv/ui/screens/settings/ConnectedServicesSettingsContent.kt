@@ -16,6 +16,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -107,7 +108,7 @@ fun ConnectedServicesSettingsContent(
         delay(120L)
         runCatching {
             when (target) {
-                TrackingFocusTarget.TRAKT -> traktFocusRequester.requestFocus()
+                TrackingFocusTarget.TRAKT -> (initialFocusRequester ?: traktFocusRequester).requestFocus()
                 TrackingFocusTarget.SIMKL -> simklFocusRequester.requestFocus()
                 TrackingFocusTarget.ANILIST -> anilistFocusRequester.requestFocus()
                 TrackingFocusTarget.KITSU -> kitsuFocusRequester.requestFocus()
@@ -498,11 +499,12 @@ private fun ConnectedServicesOverview(
     val traktConnected = traktState.mode == TraktConnectionMode.CONNECTED
     val traktProgressActive = trackingState.watchProgressSource == com.nuvio.tv.data.local.WatchProgressSource.TRAKT
 
-    LaunchedEffect(autoFocusEnabled) {
-        if (autoFocusEnabled) {
-            runCatching {
-                (initialFocusRequester ?: traktFocusRequester).requestFocus()
-            }
+    LaunchedEffect(autoFocusEnabled, initialFocusRequester) {
+        if (!autoFocusEnabled) return@LaunchedEffect
+        val requester = initialFocusRequester ?: traktFocusRequester
+        repeat(3) {
+            if (runCatching { requester.requestFocus() }.getOrDefault(false)) return@LaunchedEffect
+            withFrameNanos { }
         }
     }
 
@@ -537,7 +539,7 @@ private fun ConnectedServicesOverview(
                             leadingArtworkSize = 40.dp,
                             onClick = onTraktClick,
                             modifier = Modifier
-                                .focusRequester(traktFocusRequester)
+                                .focusRequester(initialFocusRequester ?: traktFocusRequester)
                                 .testTag(TrackingSettingsTestTags.TRAKT_PROVIDER)
                         )
                         SettingsActionRow(

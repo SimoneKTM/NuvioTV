@@ -54,6 +54,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -67,6 +68,9 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -106,6 +110,9 @@ import androidx.compose.ui.res.stringResource
 import com.nuvio.tv.R
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.map
+
+private const val RETURN_FOCUS_CATALOG_ORDER = "catalog_order"
+private const val RETURN_FOCUS_COLLECTIONS = "collections"
 
 private sealed interface AddonExperienceModeState {
     data object Loading : AddonExperienceModeState
@@ -149,6 +156,9 @@ fun AddonManagerScreen(
     val surfaceFocusRequester = remember { FocusRequester() }
     val installButtonFocusRequester = remember { FocusRequester() }
     val textFieldFocusRequester = remember { FocusRequester() }
+    val catalogOrderFocusRequester = remember { FocusRequester() }
+    val collectionsFocusRequester = remember { FocusRequester() }
+    var pendingEntryFocus by rememberSaveable { mutableStateOf<String?>(null) }
     var isEditing by remember { mutableStateOf(false) }
     val manageFromPhoneSubtitle = if (webConfigMode == com.nuvio.tv.core.server.AddonWebConfigMode.COLLECTIONS_ONLY) {
         stringResource(R.string.addon_manage_collections_from_phone_subtitle)
@@ -179,15 +189,32 @@ fun AddonManagerScreen(
     // When isEditing changes to true, focus the text field and show keyboard
     LaunchedEffect(isEditing) {
         if (isEditing) {
+            pendingEntryFocus = null
             textFieldFocusRequester.requestFocus()
             keyboardController?.show()
         }
     }
 
     val requestInputBarFocus = {
+        val requestedTarget = pendingEntryFocus
         coroutineScope.launch {
             repeat(2) { withFrameNanos { } }
-            runCatching { surfaceFocusRequester.requestFocus() }
+            val targetRequester = when (requestedTarget) {
+                RETURN_FOCUS_CATALOG_ORDER -> catalogOrderFocusRequester
+                RETURN_FOCUS_COLLECTIONS -> collectionsFocusRequester
+                else -> surfaceFocusRequester
+            }
+            var focused = false
+            for (attempt in 0 until 6) {
+                if (runCatching { targetRequester.requestFocus() }.getOrDefault(false)) {
+                    focused = true
+                    break
+                }
+                withFrameNanos { }
+            }
+            if (!focused && requestedTarget != null) {
+                runCatching { surfaceFocusRequester.requestFocus() }
+            }
         }
     }
 
@@ -229,6 +256,15 @@ fun AddonManagerScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
+            // Il focus di ritorno resta armato finché l'utente non preme un tasto:
+            // così anche l'ON_RESUME tardivo della transizione non lo sostituisce
+            // con il campo URL.
+            .onPreviewKeyEvent { event ->
+                if (event.type == KeyEventType.KeyDown && pendingEntryFocus != null) {
+                    pendingEntryFocus = null
+                }
+                false
+            }
     ) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
@@ -386,19 +422,34 @@ fun AddonManagerScreen(
             item {
                 ManageFromPhoneCard(
                     subtitle = manageFromPhoneSubtitle,
-                    onClick = { viewModel.startQrMode(webConfigMode) }
+                    onClick = {
+                        pendingEntryFocus = null
+                        viewModel.startQrMode(webConfigMode)
+                    }
                 )
             }
 
             if (!viewModel.isReadOnly && !isEssential) {
                 item {
-                    CatalogOrderEntryCard(onClick = onNavigateToCatalogOrder)
+                    CatalogOrderEntryCard(
+                        onClick = {
+                            pendingEntryFocus = RETURN_FOCUS_CATALOG_ORDER
+                            onNavigateToCatalogOrder()
+                        },
+                        modifier = Modifier.focusRequester(catalogOrderFocusRequester)
+                    )
                 }
             }
 
             if (!isEssential) {
                 item {
-                    CollectionsEntryCard(onClick = onNavigateToCollections)
+                    CollectionsEntryCard(
+                        onClick = {
+                            pendingEntryFocus = RETURN_FOCUS_COLLECTIONS
+                            onNavigateToCollections()
+                        },
+                        modifier = Modifier.focusRequester(collectionsFocusRequester)
+                    )
                 }
             }
 
@@ -624,12 +675,15 @@ private fun ManageFromPhoneCard(
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-private fun CatalogOrderEntryCard(onClick: () -> Unit) {
+private fun CatalogOrderEntryCard(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
     var isFocused by remember { mutableStateOf(false) }
 
     Surface(
         onClick = onClick,
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .onFocusChanged { isFocused = it.isFocused },
         colors = ClickableSurfaceDefaults.colors(
@@ -685,12 +739,15 @@ private fun CatalogOrderEntryCard(onClick: () -> Unit) {
 
 @OptIn(ExperimentalTvMaterial3Api::class)
 @Composable
-private fun CollectionsEntryCard(onClick: () -> Unit) {
+private fun CollectionsEntryCard(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
     var isFocused by remember { mutableStateOf(false) }
 
     Surface(
         onClick = onClick,
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .onFocusChanged { isFocused = it.isFocused },
         colors = ClickableSurfaceDefaults.colors(

@@ -35,6 +35,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -87,6 +88,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -234,6 +236,28 @@ private const val SETTINGS_DETAIL_FOCUS_DELAY_MS = 120L
 private const val SETTINGS_TAB_FOCUS_SELECT_DELAY_MS = 140L
 private const val SETTINGS_DETAIL_ANIM_IN_DURATION_MS = 420
 private const val SETTINGS_DETAIL_ANIM_OUT_DURATION_MS = 360
+
+// Porta il focus sulla riga di un hub interno (anche se la LazyColumn è
+// scorsa e la riga non è ancora composta), con qualche frame di margine per
+// il ripristino automatico del focus dopo il BACK da una sotto-sezione.
+private suspend fun focusHubRow(
+    requester: FocusRequester?,
+    listState: LazyListState? = null,
+    index: Int = -1
+): Boolean {
+    if (requester == null) return false
+    if (runCatching { requester.requestFocus() }.getOrDefault(false)) return true
+    if (listState != null && index >= 0) {
+        runCatching { listState.scrollToItem(index) }
+        repeat(2) { withFrameNanos { } }
+        if (runCatching { requester.requestFocus() }.getOrDefault(false)) return true
+    }
+    repeat(3) {
+        withFrameNanos { }
+        if (runCatching { requester.requestFocus() }.getOrDefault(false)) return true
+    }
+    return false
+}
 
 private sealed interface ExperienceModeLoadState {
     data object Loading : ExperienceModeLoadState
@@ -447,18 +471,27 @@ fun SettingsScreen(
     var extraSection by rememberSaveable { mutableStateOf(ExtraSettingsSection.Hub) }
     var pendingContentFocusCategory by remember { mutableStateOf<SettingsCategory?>(null) }
     var pendingContentFocusRequestId by remember { mutableLongStateOf(0L) }
+    // Dopo la conferma di un cambio modalità (Essenziale <-> Avanzata) il
+    // contenuto del dettaglio viene sostituito e il nodo che aveva il focus
+    // sparisce: senza un ripristino esplicito il focus scivola sulla rail
+    // dell'app. Registriamo la modalità di partenza e, appena arriva quella
+    // nuova, riportiamo il focus sulla riga della modalità.
+    var pendingExperienceModeFocus by remember { mutableStateOf(false) }
+    var experienceModeBeforeSwitch by remember { mutableStateOf(false) }
     var allowDetailAutofocus by remember { mutableStateOf(false) }
-    // Categoria della tab attualmente focusata (layout Horizon): serve sia al
-    // glide che all'entry forzato su Account.
-    var focusedTabCategory by remember { mutableStateOf<SettingsCategory?>(null) }
-    // Durante l'entry il rail non deve ripristinare l'ultima categoria salvata:
-    // ci pensa il LaunchedEffect(Unit) a piazzare il focus su Account.
+    // Categoria della voce rail/tab attualmente focusata (entrambi i layout):
+    // serve al glide, al select-on-focus Horizon e alla verifica dell'entry.
+    var focusedRailCategory by remember { mutableStateOf<SettingsCategory?>(null) }
+    // Durante l'entry il rail non deve ripristinare una voce diversa da quella
+    // di destinazione: ci pensa il LaunchedEffect(Unit) a piazzare il focus.
     var entryFocusSettled by remember { mutableStateOf(false) }
-    // Il primo input dell'utente interrompe subito l'enforcement di Account:
+    // Il primo input dell'utente interrompe subito l'enforcement dell'entry:
     // l'entry non deve mai combattere contro la navigazione.
     var entryUserOverride by remember { mutableStateOf(false) }
 
     val focusManager = LocalFocusManager.current
+    val railListState = rememberLazyListState()
+    val latestVisibleSections by rememberUpdatedState(visibleSections)
 
     // Se la schermata viene chiusa mentre il focus è dentro il dettaglio,
     // l'esclusione del rail va azzerata: altrimenti le icone restano
@@ -474,55 +507,74 @@ fun SettingsScreen(
     }
 
     LaunchedEffect(Unit) {
-        // Il gear deve aprire sempre Impostazioni su Account, non sull'ultima
-        // categoria usata: selectedCategory e' rememberSaveable e puo'
-        // ripristinare PROFILES (o altro) al rientro. Il ripristino automatico
-        // del focus (e la selezione ritardata della tab focusata) possono
-        // scattare qualche centinaio di ms dopo l'entry: quindi non basta un
-        // requestFocus una tantum, serve mantenere Account per una finestra
-        // con verifica di stabilita'. Il primo tasto dell'utente interrompe
-        // subito l'enforcement.
-        if (visibleSections.any { it.category == SettingsCategory.ACCOUNT }) {
-            selectedCategory = SettingsCategory.ACCOUNT
-            withFrameNanos { }
-            withFrameNanos { }
-            val accountRequester = railFocusRequesters[SettingsCategory.ACCOUNT]
-            if (isHorizonStyle && accountRequester != null) {
-                var stableChecks = 0
-                for (attempt in 0 until 40) {
-                    if (entryUserOverride) break
-                    if (focusedTabCategory != SettingsCategory.ACCOUNT) {
-                        runCatching { accountRequester.requestFocus() }
-                    }
-                    if (selectedCategory != SettingsCategory.ACCOUNT) {
-                        selectedCategory = SettingsCategory.ACCOUNT
-                    }
-                    withFrameNanos { }
-                    if (
-                        focusedTabCategory == SettingsCategory.ACCOUNT &&
-                        selectedCategory == SettingsCategory.ACCOUNT
-                    ) {
-                        stableChecks += 1
-                    } else {
-                        stableChecks = 0
-                    }
-                    // Dopo i primi ~0.6s richiedi ~1.2s di focus stabile su
-                    // Account consecutivi prima di considerare assestata
-                    // l'entry (copre il ripristino automatico del focus).
-                    if (attempt >= 8 && stableChecks >= 15) break
-                    delay(80L)
+        // All'ingresso il focus deve atterrare sulla prima voce visibile;
+        // tornando da una sottoschermata (es. Addon da "Contenuti e
+        // scoperta") deve restare sulla categoria che l'aveva aperta.
+        // selectedCategory è rememberSaveable: al primo ingresso vale la
+        // prima sezione visibile, al rientro da una rotta figlia torna la
+        // categoria selezionata prima di navigare. Il ripristino automatico
+        // del focus può scattare qualche centinaio di ms dopo l'entry: quindi
+        // non basta un requestFocus una tantum, serve mantenere la voce di
+        // destinazione per una finestra con verifica di stabilità. Il primo
+        // tasto dell'utente interrompe subito l'enforcement.
+        withFrameNanos { }
+        withFrameNanos { }
+        fun resolveEntryTarget(): SettingsCategory? {
+            val visible = latestVisibleSections
+            val current = selectedCategory
+            if (visible.any { it.category == current }) return current
+            return visible.firstOrNull()?.category
+        }
+        suspend fun focusRailItem(category: SettingsCategory) {
+            val requester = railFocusRequesters[category] ?: return
+            val requested = runCatching { requester.requestFocus() }.getOrDefault(false)
+            if (!requested) {
+                // Voce non ancora composta (lista lazy scrollata): la porta in
+                // vista e riprova, così il rientro non perde il focus.
+                val index = latestVisibleSections.indexOfFirst { it.category == category }
+                if (index >= 0) {
+                    runCatching { railListState.scrollToItem(index) }
+                    repeat(2) { withFrameNanos { } }
+                    runCatching { requester.requestFocus() }
                 }
-                if (!entryUserOverride) {
-                    runCatching { accountRequester.requestFocus() }
-                    if (selectedCategory != SettingsCategory.ACCOUNT) {
-                        selectedCategory = SettingsCategory.ACCOUNT
-                    }
-                }
-            } else {
-                runCatching { railContainerFocusRequester.requestFocus() }
             }
-        } else {
-            runCatching { railContainerFocusRequester.requestFocus() }
+        }
+        val initialTarget = resolveEntryTarget()
+        if (initialTarget == null) {
+            entryFocusSettled = true
+            return@LaunchedEffect
+        }
+        var target: SettingsCategory = initialTarget
+        if (selectedCategory != target) selectedCategory = target
+        var stableChecks = 0
+        for (attempt in 0 until 40) {
+            if (entryUserOverride) break
+            target = resolveEntryTarget() ?: target
+            if (selectedCategory != target) selectedCategory = target
+            if (focusedRailCategory != target) {
+                focusRailItem(target)
+            }
+            withFrameNanos { }
+            if (
+                focusedRailCategory == target &&
+                selectedCategory == target
+            ) {
+                stableChecks += 1
+            } else {
+                stableChecks = 0
+            }
+            // Dopo i primi ~0.6s richiedi ~1.2s di focus stabile sulla voce
+            // di destinazione consecutivi prima di considerare assestata
+            // l'entry (copre il ripristino automatico del focus).
+            if (attempt >= 8 && stableChecks >= 15) break
+            delay(80L)
+        }
+        if (!entryUserOverride) {
+            target = resolveEntryTarget() ?: target
+            if (selectedCategory != target) selectedCategory = target
+            if (focusedRailCategory != target) {
+                focusRailItem(target)
+            }
         }
         entryFocusSettled = true
     }
@@ -542,6 +594,30 @@ fun SettingsScreen(
         pendingContentFocusCategory = null
     }
 
+    LaunchedEffect(isEssentialMode, pendingExperienceModeFocus) {
+        if (!pendingExperienceModeFocus) return@LaunchedEffect
+        // Il cambio è reale solo quando la modalità osservata differisce da
+        // quella registrata alla conferma: fino ad allora il contenuto nel
+        // dettaglio è ancora quello vecchio (e il focus può già essere
+        // tornato sulla sua riga).
+        if (isEssentialMode == experienceModeBeforeSwitch) return@LaunchedEffect
+        if (selectedCategory != SettingsCategory.ADVANCED) {
+            pendingExperienceModeFocus = false
+            return@LaunchedEffect
+        }
+        allowDetailAutofocus = true
+        val requester = contentFocusRequesters[SettingsCategory.ADVANCED]
+        val focused = if (requester != null) {
+            runCatching { requester.requestFocusAfterFrames(frames = 2) }.getOrDefault(false)
+        } else {
+            false
+        }
+        if (!focused) {
+            focusManager.moveFocus(if (isHorizonStyle) FocusDirection.Down else FocusDirection.Right)
+        }
+        pendingExperienceModeFocus = false
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -549,6 +625,15 @@ fun SettingsScreen(
             // schermata uscente finché questa non è pronta, così non si vedono
             // due barre sovrapposte durante il cambio di rotta (issue #11).
             .background(NuvioTheme.colors.Background)
+            .onPreviewKeyEvent { event ->
+                // Qualsiasi tasto dell'utente (anche mentre il focus non è
+                // ancora sul rail) interrompe l'enforcement dell'entry.
+                if (event.type == KeyEventType.KeyDown) {
+                    entryUserOverride = true
+                    entryFocusSettled = true
+                }
+                false
+            }
             .padding(
                 // 72dp: la rail nera laterale è larga 64dp; con 32dp la
                 // colonna delle categorie finiva sotto il nero.
@@ -565,7 +650,6 @@ fun SettingsScreen(
                 .fillMaxSize()
         ) {
             var railHadFocus by remember { mutableStateOf(false) }
-            val railListState = rememberLazyListState()
 
             val onSectionClick: (SettingsSectionSpec) -> Unit = { section ->
                 allowDetailAutofocus = true
@@ -588,11 +672,11 @@ fun SettingsScreen(
                     }
                 }
 
-                LaunchedEffect(focusedTabCategory) {
-                    val category = focusedTabCategory ?: return@LaunchedEffect
-                    // Durante l'entry su Account il focus puo' transitare su
-                    // altre tab: non lasciare che il select-on-focus cambi
-                    // categoria prima che l'entry sia assestata.
+                LaunchedEffect(focusedRailCategory) {
+                    val category = focusedRailCategory ?: return@LaunchedEffect
+                    // Durante l'entry il focus può transitare su altre tab: non
+                    // lasciare che il select-on-focus cambi categoria prima che
+                    // l'entry sia assestata.
                     if (!entryFocusSettled) return@LaunchedEffect
                     delay(SETTINGS_TAB_FOCUS_SELECT_DELAY_MS)
                     selectFocusedTab(category)
@@ -663,7 +747,7 @@ fun SettingsScreen(
                                         entryFocusSettled = true
                                     }
                                     if (event.type == KeyEventType.KeyDown && event.key == Key.DirectionDown) {
-                                        focusedTabCategory?.let(selectFocusedTab)
+                                        focusedRailCategory?.let(selectFocusedTab)
                                         allowDetailAutofocus = true
                                     }
                                     false
@@ -683,7 +767,7 @@ fun SettingsScreen(
                                     focusRequester = railFocusRequesters[section.category],
                                     onClick = { onSectionClick(section) },
                                     onFocused = {
-                                        focusedTabCategory = section.category
+                                        focusedRailCategory = section.category
                                     },
                                     onFocusedTabPositioned = { tabCoordinates ->
                                         topBarCoordinates?.let { container ->
@@ -708,12 +792,11 @@ fun SettingsScreen(
                                 detailFocusInside = state.hasFocus
                                 PrimeRailFocusGuard.railFocusSearchExcluded.value = state.hasFocus
                                 if (state.hasFocus && !allowDetailAutofocus) {
-                                    val restoreCategory = if (entryFocusSettled) {
-                                        selectedCategory
-                                    } else {
-                                        SettingsCategory.ACCOUNT
-                                    }
-                                    railFocusRequesters[restoreCategory]?.let { requester ->
+                                    // Anche durante l'entry il rientro è sulla
+                                    // categoria selezionata (prima voce visibile
+                                    // all'ingresso, categoria ripristinata al
+                                    // ritorno da una sottoschermata).
+                                    railFocusRequesters[selectedCategory]?.let { requester ->
                                         runCatching { requester.requestFocus() }
                                     }
                                 }
@@ -816,7 +899,12 @@ integrationAnimeSkipFocusRequester = integrationAnimeSkipFocusRequester,
                                 onNavigateToAuthQrSignIn = onNavigateToAuthQrSignIn,
                                 onNavigateToSupportersContributors = onNavigateToSupportersContributors,
                                 onNavigateToLicensesAttributions = onNavigateToLicensesAttributions,
-                                onCategoryChange = { selectedCategory = it }
+                                onCategoryChange = { selectedCategory = it },
+                                onExperienceModeChangeConfirmed = {
+                                    experienceModeBeforeSwitch = isEssentialMode
+                                    allowDetailAutofocus = true
+                                    pendingExperienceModeFocus = true
+                                }
                             )
                         }
                     }
@@ -877,14 +965,19 @@ integrationAnimeSkipFocusRequester = integrationAnimeSkipFocusRequester,
                                 val justGainedFocus = !railHadFocus && state.hasFocus
                                 railHadFocus = state.hasFocus
                                 if (justGainedFocus) {
-                                    val requester = railFocusRequesters[selectedCategory]
-                                    val requested = if (requester != null) {
-                                        runCatching { requester.requestFocus() }.isSuccess
+                                    if (!entryFocusSettled) {
+                                        // Entry in corso: il focus sulla voce di
+                                        // destinazione lo piazza il LaunchedEffect(Unit).
                                     } else {
-                                        false
-                                    }
-                                    if (!requested) {
-                                        focusManager.moveFocus(FocusDirection.Down)
+                                        val requester = railFocusRequesters[selectedCategory]
+                                        val requested = if (requester != null) {
+                                            runCatching { requester.requestFocus() }.isSuccess
+                                        } else {
+                                            false
+                                        }
+                                        if (!requested) {
+                                            focusManager.moveFocus(FocusDirection.Down)
+                                        }
                                     }
                                 }
                             }
@@ -910,6 +1003,7 @@ integrationAnimeSkipFocusRequester = integrationAnimeSkipFocusRequester,
                                 isSelected = selectedCategory == section.category,
                                 focusRequester = railFocusRequesters[section.category],
                                 onClick = { onSectionClick(section) },
+                                onFocused = { focusedRailCategory = section.category },
                                 onFocusedItemPositioned = if (isZenRailGlide) {
                                     { itemCoordinates ->
                                         railCoordinates?.let { container ->
@@ -1024,7 +1118,12 @@ integrationAnimeSkipFocusRequester = integrationAnimeSkipFocusRequester,
                         onNavigateToAuthQrSignIn = onNavigateToAuthQrSignIn,
                         onNavigateToSupportersContributors = onNavigateToSupportersContributors,
                         onNavigateToLicensesAttributions = onNavigateToLicensesAttributions,
-                        onCategoryChange = { selectedCategory = it }
+                        onCategoryChange = { selectedCategory = it },
+                        onExperienceModeChangeConfirmed = {
+                            experienceModeBeforeSwitch = isEssentialMode
+                            allowDetailAutofocus = true
+                            pendingExperienceModeFocus = true
+                        }
                     )
                 }
             }
@@ -1077,7 +1176,8 @@ private fun SettingsDetailPane(
     onNavigateToAuthQrSignIn: () -> Unit,
     onNavigateToSupportersContributors: () -> Unit,
     onNavigateToLicensesAttributions: () -> Unit,
-    onCategoryChange: (SettingsCategory) -> Unit
+    onCategoryChange: (SettingsCategory) -> Unit,
+    onExperienceModeChangeConfirmed: () -> Unit = {}
 ) {
     when (selectedCategory) {
         SettingsCategory.PROFILES -> ProfileSettingsContent(
@@ -1164,7 +1264,8 @@ private fun SettingsDetailPane(
                     contentFocusRequesters[SettingsCategory.ADVANCED]
                 } else {
                     null
-                }
+                },
+                onExperienceModeChangeConfirmed = onExperienceModeChangeConfirmed
             )
         } else {
             AdvancedSettingsContent(
@@ -1173,7 +1274,8 @@ private fun SettingsDetailPane(
                 } else {
                     null
                 },
-                experienceModeViewModel = experienceModeViewModel
+                experienceModeViewModel = experienceModeViewModel,
+                onExperienceModeChangeConfirmed = onExperienceModeChangeConfirmed
             )
         }
         SettingsCategory.INTEGRATION -> IntegrationSettingsContent(
@@ -1293,19 +1395,31 @@ private fun LibrarySettingsHubContent(
     connectedServicesFocusRequester: FocusRequester,
     autoFocusEnabled: Boolean
 ) {
+    val hubListState = rememberLazyListState()
+    val hubEntryFocusRequester = initialFocusRequester ?: hubFocusRequester
+    val connectedServicesRowRequester = remember { FocusRequester() }
+    var hubReturnSection by remember { mutableStateOf<LibrarySettingsSection?>(null) }
+
     BackHandler(enabled = selectedSection != LibrarySettingsSection.Hub) {
+        hubReturnSection = selectedSection
         onSelectSection(LibrarySettingsSection.Hub)
     }
-    val hubEntryFocusRequester = initialFocusRequester ?: hubFocusRequester
 
     LaunchedEffect(selectedSection, autoFocusEnabled) {
         if (!autoFocusEnabled) return@LaunchedEffect
-        val requester = when (selectedSection) {
-            LibrarySettingsSection.Hub -> hubEntryFocusRequester
-            LibrarySettingsSection.Sources -> sourcesFocusRequester
-            LibrarySettingsSection.ConnectedServices -> connectedServicesFocusRequester
+        when (selectedSection) {
+            LibrarySettingsSection.Hub -> {
+                val returnSection = hubReturnSection
+                hubReturnSection = null
+                if (returnSection == LibrarySettingsSection.ConnectedServices) {
+                    focusHubRow(connectedServicesRowRequester, hubListState, 1)
+                } else {
+                    focusHubRow(hubEntryFocusRequester, hubListState, 0)
+                }
+            }
+            LibrarySettingsSection.Sources -> focusHubRow(sourcesFocusRequester)
+            LibrarySettingsSection.ConnectedServices -> focusHubRow(connectedServicesFocusRequester)
         }
-        runCatching { requester.requestFocus() }
     }
 
     when (selectedSection) {
@@ -1323,11 +1437,10 @@ private fun LibrarySettingsHubContent(
                         .fillMaxWidth()
                         .weight(1f)
                 ) {
-                    val libraryHubState = rememberLazyListState()
                     Box(modifier = Modifier.fillMaxSize()) {
                         LazyColumn(
-                            state = libraryHubState,
-                            modifier = Modifier.rowsListDownRecovery(libraryHubState),
+                            state = hubListState,
+                            modifier = Modifier.rowsListDownRecovery(hubListState),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             item(key = "library_hub_sources") {
@@ -1344,11 +1457,12 @@ private fun LibrarySettingsHubContent(
                                     title = stringResource(R.string.settings_connected_services_title),
                                     subtitle = stringResource(R.string.settings_connected_services_subtitle),
                                     onClick = { onSelectSection(LibrarySettingsSection.ConnectedServices) },
-                                    leadingIcon = Icons.Default.Link
+                                    leadingIcon = Icons.Default.Link,
+                                    modifier = Modifier.focusRequester(connectedServicesRowRequester)
                                 )
                             }
                         }
-                        SettingsVerticalScrollIndicators(state = libraryHubState)
+                        SettingsVerticalScrollIndicators(state = hubListState)
                     }
                 }
             }
@@ -1388,25 +1502,68 @@ private fun AnimeSettingsContent(
     isEssentialMode: Boolean,
     autoFocusEnabled: Boolean
 ) {
-    BackHandler(enabled = selectedSection != AnimeSettingsSection.Hub) {
-        onSelectSection(AnimeSettingsSection.Hub)
-    }
+    val hubListState = rememberLazyListState()
+    val integrationsListState = rememberLazyListState()
     val hubEntryFocusRequester = initialFocusRequester ?: hubFocusRequester
+    val hubContentDiscoveryRowRequester = remember { FocusRequester() }
+    val hubLayoutRowRequester = remember { FocusRequester() }
+    val hubIntegrationsRowRequester = remember { FocusRequester() }
+    val integrationMdbListRowRequester = remember { FocusRequester() }
+    val integrationTvdbRowRequester = remember { FocusRequester() }
+    val integrationAnimeSkipRowRequester = remember { FocusRequester() }
+    val integrationOpenSubtitlesRowRequester = remember { FocusRequester() }
+    var hubReturnSection by remember { mutableStateOf<AnimeSettingsSection?>(null) }
+    var integrationsReturnSection by remember { mutableStateOf<AnimeSettingsSection?>(null) }
+    val isIntegrationDetail = selectedSection == AnimeSettingsSection.Tmdb ||
+        selectedSection == AnimeSettingsSection.MdbList ||
+        selectedSection == AnimeSettingsSection.Tvdb ||
+        selectedSection == AnimeSettingsSection.AnimeSkip ||
+        selectedSection == AnimeSettingsSection.OpenSubtitles
+
+    BackHandler(enabled = selectedSection != AnimeSettingsSection.Hub) {
+        if (isIntegrationDetail) {
+            integrationsReturnSection = selectedSection
+            onSelectSection(AnimeSettingsSection.Integrations)
+        } else {
+            hubReturnSection = selectedSection
+            onSelectSection(AnimeSettingsSection.Hub)
+        }
+    }
 
     LaunchedEffect(selectedSection, autoFocusEnabled) {
         if (!autoFocusEnabled) return@LaunchedEffect
-        val requester = when (selectedSection) {
-            AnimeSettingsSection.Hub -> hubEntryFocusRequester
-            AnimeSettingsSection.ContentDiscovery -> contentDiscoveryFocusRequester
-            AnimeSettingsSection.Layout -> layoutFocusRequester
-            AnimeSettingsSection.Integrations -> integrationsFocusRequester
-            AnimeSettingsSection.Tmdb -> tmdbFocusRequester
-            AnimeSettingsSection.MdbList -> mdbListFocusRequester
-            AnimeSettingsSection.Tvdb -> tvdbFocusRequester
-            AnimeSettingsSection.AnimeSkip -> animeSkipFocusRequester
-            AnimeSettingsSection.OpenSubtitles -> openSubtitlesFocusRequester
+        when (selectedSection) {
+            AnimeSettingsSection.Hub -> {
+                val returnSection = hubReturnSection
+                hubReturnSection = null
+                when (returnSection) {
+                    AnimeSettingsSection.ContentDiscovery ->
+                        focusHubRow(hubContentDiscoveryRowRequester, hubListState, 1)
+                    AnimeSettingsSection.Layout -> focusHubRow(hubLayoutRowRequester, hubListState, 2)
+                    AnimeSettingsSection.Integrations -> focusHubRow(hubIntegrationsRowRequester, hubListState, 3)
+                    else -> focusHubRow(hubEntryFocusRequester, hubListState, 0)
+                }
+            }
+            AnimeSettingsSection.ContentDiscovery -> focusHubRow(contentDiscoveryFocusRequester)
+            AnimeSettingsSection.Layout -> focusHubRow(layoutFocusRequester)
+            AnimeSettingsSection.Integrations -> {
+                val returnSection = integrationsReturnSection
+                integrationsReturnSection = null
+                val (requester, index) = when (returnSection) {
+                    AnimeSettingsSection.MdbList -> integrationMdbListRowRequester to 1
+                    AnimeSettingsSection.Tvdb -> integrationTvdbRowRequester to 2
+                    AnimeSettingsSection.AnimeSkip -> integrationAnimeSkipRowRequester to 3
+                    AnimeSettingsSection.OpenSubtitles -> integrationOpenSubtitlesRowRequester to 4
+                    else -> integrationsFocusRequester to 0
+                }
+                focusHubRow(requester, integrationsListState, index)
+            }
+            AnimeSettingsSection.Tmdb -> focusHubRow(tmdbFocusRequester)
+            AnimeSettingsSection.MdbList -> focusHubRow(mdbListFocusRequester)
+            AnimeSettingsSection.Tvdb -> focusHubRow(tvdbFocusRequester)
+            AnimeSettingsSection.AnimeSkip -> focusHubRow(animeSkipFocusRequester)
+            AnimeSettingsSection.OpenSubtitles -> focusHubRow(openSubtitlesFocusRequester)
         }
-        runCatching { requester.requestFocus() }
     }
 
     when (selectedSection) {
@@ -1424,13 +1581,12 @@ private fun AnimeSettingsContent(
                         .fillMaxWidth()
                         .weight(1f)
                 ) {
-                    val animeHubState = rememberLazyListState()
                     val layoutSettingsViewModel: LayoutSettingsViewModel = hiltViewModel()
                     val layoutUiState by layoutSettingsViewModel.uiState.collectAsStateWithLifecycle()
                     Box(modifier = Modifier.fillMaxSize()) {
                         LazyColumn(
-                            state = animeHubState,
-                            modifier = Modifier.rowsListDownRecovery(animeHubState),
+                            state = hubListState,
+                            modifier = Modifier.rowsListDownRecovery(hubListState),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             item(key = "anime_hub_tab_visibility") {
@@ -1443,7 +1599,8 @@ private fun AnimeSettingsContent(
                                         layoutSettingsViewModel.onEvent(
                                             LayoutSettingsEvent.SetAnimeTabVisible(it)
                                         )
-                                    }
+                                    },
+                                    modifier = Modifier.focusRequester(hubEntryFocusRequester)
                                 )
                             }
                             item(key = "anime_hub_content_discovery") {
@@ -1452,7 +1609,7 @@ private fun AnimeSettingsContent(
                                     subtitle = stringResource(R.string.settings_anime_content_discovery_subtitle),
                                     onClick = { onSelectSection(AnimeSettingsSection.ContentDiscovery) },
                                     leadingIcon = Icons.Default.Explore,
-                                    modifier = Modifier.focusRequester(hubEntryFocusRequester)
+                                    modifier = Modifier.focusRequester(hubContentDiscoveryRowRequester)
                                 )
                             }
                             item(key = "anime_hub_layout") {
@@ -1460,7 +1617,8 @@ private fun AnimeSettingsContent(
                                     title = stringResource(R.string.settings_anime_layout_title),
                                     subtitle = stringResource(R.string.settings_anime_layout_subtitle),
                                     onClick = { onSelectSection(AnimeSettingsSection.Layout) },
-                                    leadingIcon = Icons.Default.GridView
+                                    leadingIcon = Icons.Default.GridView,
+                                    modifier = Modifier.focusRequester(hubLayoutRowRequester)
                                 )
                             }
                             item(key = "anime_hub_integrations") {
@@ -1468,11 +1626,12 @@ private fun AnimeSettingsContent(
                                     title = stringResource(R.string.settings_anime_integrations_title),
                                     subtitle = stringResource(R.string.settings_anime_integrations_subtitle),
                                     onClick = { onSelectSection(AnimeSettingsSection.Integrations) },
-                                    leadingIcon = Icons.Default.Link
+                                    leadingIcon = Icons.Default.Link,
+                                    modifier = Modifier.focusRequester(hubIntegrationsRowRequester)
                                 )
                             }
                         }
-                        SettingsVerticalScrollIndicators(state = animeHubState)
+                        SettingsVerticalScrollIndicators(state = hubListState)
                     }
                 }
             }
@@ -1538,11 +1697,10 @@ private fun AnimeSettingsContent(
                         .fillMaxWidth()
                         .weight(1f)
                 ) {
-                    val animeIntegrationsState = rememberLazyListState()
                     Box(modifier = Modifier.fillMaxSize()) {
                         LazyColumn(
-                            state = animeIntegrationsState,
-                            modifier = Modifier.rowsListDownRecovery(animeIntegrationsState),
+                            state = integrationsListState,
+                            modifier = Modifier.rowsListDownRecovery(integrationsListState),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                             contentPadding = PaddingValues(8.dp)
                         ) {
@@ -1550,39 +1708,44 @@ private fun AnimeSettingsContent(
                                 SettingsActionRow(
                                     title = "TMDB",
                                     subtitle = stringResource(R.string.settings_tmdb_subtitle),
-                                    onClick = { onSelectSection(AnimeSettingsSection.Tmdb) }
+                                    onClick = { onSelectSection(AnimeSettingsSection.Tmdb) },
+                                    modifier = Modifier.focusRequester(integrationsFocusRequester)
                                 )
                             }
                             item(key = "anime_integration_mdblist") {
                                 SettingsActionRow(
                                     title = "MDBList",
                                     subtitle = stringResource(R.string.settings_mdblist_subtitle),
-                                    onClick = { onSelectSection(AnimeSettingsSection.MdbList) }
+                                    onClick = { onSelectSection(AnimeSettingsSection.MdbList) },
+                                    modifier = Modifier.focusRequester(integrationMdbListRowRequester)
                                 )
                             }
                             item(key = "anime_integration_tvdb") {
                                 SettingsActionRow(
                                     title = "TVDB",
                                     subtitle = stringResource(R.string.settings_tvdb_subtitle),
-                                    onClick = { onSelectSection(AnimeSettingsSection.Tvdb) }
+                                    onClick = { onSelectSection(AnimeSettingsSection.Tvdb) },
+                                    modifier = Modifier.focusRequester(integrationTvdbRowRequester)
                                 )
                             }
                             item(key = "anime_integration_animeskip") {
                                 SettingsActionRow(
                                     title = "Anime-Skip",
                                     subtitle = stringResource(R.string.settings_animeskip_subtitle),
-                                    onClick = { onSelectSection(AnimeSettingsSection.AnimeSkip) }
+                                    onClick = { onSelectSection(AnimeSettingsSection.AnimeSkip) },
+                                    modifier = Modifier.focusRequester(integrationAnimeSkipRowRequester)
                                 )
                             }
                             item(key = "anime_integration_opensubtitles") {
                                 SettingsActionRow(
                                     title = "OpenSubtitles",
                                     subtitle = stringResource(R.string.settings_opensubtitles_subtitle),
-                                    onClick = { onSelectSection(AnimeSettingsSection.OpenSubtitles) }
+                                    onClick = { onSelectSection(AnimeSettingsSection.OpenSubtitles) },
+                                    modifier = Modifier.focusRequester(integrationOpenSubtitlesRowRequester)
                                 )
                             }
                         }
-                        SettingsVerticalScrollIndicators(state = animeIntegrationsState)
+                        SettingsVerticalScrollIndicators(state = integrationsListState)
                     }
                 }
             }
@@ -1639,26 +1802,69 @@ private fun ExtraSettingsContent(
     val extraAnimeSkipFocusRequester = remember { FocusRequester() }
     val extraOpenSubtitlesFocusRequester = remember { FocusRequester() }
     val extraLayoutFocusRequester = remember { FocusRequester() }
+    val hubListState = rememberLazyListState()
+    val integrationsListState = rememberLazyListState()
+    val hubEntryFocusRequester = initialFocusRequester ?: hubFocusRequester
+    val hubContentDiscoveryRowRequester = remember { FocusRequester() }
+    val hubLayoutRowRequester = remember { FocusRequester() }
+    val hubIntegrationsRowRequester = remember { FocusRequester() }
+    val integrationMdbListRowRequester = remember { FocusRequester() }
+    val integrationTvdbRowRequester = remember { FocusRequester() }
+    val integrationAnimeSkipRowRequester = remember { FocusRequester() }
+    val integrationOpenSubtitlesRowRequester = remember { FocusRequester() }
+    var hubReturnSection by remember { mutableStateOf<ExtraSettingsSection?>(null) }
+    var integrationsReturnSection by remember { mutableStateOf<ExtraSettingsSection?>(null) }
+    val isIntegrationDetail = selectedSection == ExtraSettingsSection.Tmdb ||
+        selectedSection == ExtraSettingsSection.MdbList ||
+        selectedSection == ExtraSettingsSection.Tvdb ||
+        selectedSection == ExtraSettingsSection.AnimeSkip ||
+        selectedSection == ExtraSettingsSection.OpenSubtitles
 
     BackHandler(enabled = selectedSection != ExtraSettingsSection.Hub) {
-        onSelectSection(ExtraSettingsSection.Hub)
+        if (isIntegrationDetail) {
+            integrationsReturnSection = selectedSection
+            onSelectSection(ExtraSettingsSection.Integrations)
+        } else {
+            hubReturnSection = selectedSection
+            onSelectSection(ExtraSettingsSection.Hub)
+        }
     }
-    val hubEntryFocusRequester = initialFocusRequester ?: hubFocusRequester
 
     LaunchedEffect(selectedSection, autoFocusEnabled) {
         if (!autoFocusEnabled) return@LaunchedEffect
-        val requester = when (selectedSection) {
-            ExtraSettingsSection.Hub -> hubEntryFocusRequester
-            ExtraSettingsSection.ContentDiscovery -> contentDiscoveryFocusRequester
-            ExtraSettingsSection.Layout -> extraLayoutFocusRequester
-            ExtraSettingsSection.Integrations -> integrationsFocusRequester
-            ExtraSettingsSection.Tmdb -> extraTmdbFocusRequester
-            ExtraSettingsSection.MdbList -> extraMdbListFocusRequester
-            ExtraSettingsSection.Tvdb -> extraTvdbFocusRequester
-            ExtraSettingsSection.AnimeSkip -> extraAnimeSkipFocusRequester
-            ExtraSettingsSection.OpenSubtitles -> extraOpenSubtitlesFocusRequester
+        when (selectedSection) {
+            ExtraSettingsSection.Hub -> {
+                val returnSection = hubReturnSection
+                hubReturnSection = null
+                when (returnSection) {
+                    ExtraSettingsSection.ContentDiscovery ->
+                        focusHubRow(hubContentDiscoveryRowRequester, hubListState, 3)
+                    ExtraSettingsSection.Layout -> focusHubRow(hubLayoutRowRequester, hubListState, 4)
+                    ExtraSettingsSection.Integrations ->
+                        focusHubRow(hubIntegrationsRowRequester, hubListState, 5)
+                    else -> focusHubRow(hubEntryFocusRequester, hubListState, 0)
+                }
+            }
+            ExtraSettingsSection.ContentDiscovery -> focusHubRow(contentDiscoveryFocusRequester)
+            ExtraSettingsSection.Layout -> focusHubRow(extraLayoutFocusRequester)
+            ExtraSettingsSection.Integrations -> {
+                val returnSection = integrationsReturnSection
+                integrationsReturnSection = null
+                val (requester, index) = when (returnSection) {
+                    ExtraSettingsSection.MdbList -> integrationMdbListRowRequester to 1
+                    ExtraSettingsSection.Tvdb -> integrationTvdbRowRequester to 2
+                    ExtraSettingsSection.AnimeSkip -> integrationAnimeSkipRowRequester to 3
+                    ExtraSettingsSection.OpenSubtitles -> integrationOpenSubtitlesRowRequester to 4
+                    else -> integrationsFocusRequester to 0
+                }
+                focusHubRow(requester, integrationsListState, index)
+            }
+            ExtraSettingsSection.Tmdb -> focusHubRow(extraTmdbFocusRequester)
+            ExtraSettingsSection.MdbList -> focusHubRow(extraMdbListFocusRequester)
+            ExtraSettingsSection.Tvdb -> focusHubRow(extraTvdbFocusRequester)
+            ExtraSettingsSection.AnimeSkip -> focusHubRow(extraAnimeSkipFocusRequester)
+            ExtraSettingsSection.OpenSubtitles -> focusHubRow(extraOpenSubtitlesFocusRequester)
         }
-        runCatching { requester.requestFocus() }
     }
 
     when (selectedSection) {
@@ -1676,15 +1882,14 @@ private fun ExtraSettingsContent(
                         .fillMaxWidth()
                         .weight(1f)
                 ) {
-                    val extraHubState = rememberLazyListState()
                     val extraHubViewModel: com.nuvio.tv.ui.screens.extra.ExtraHubViewModel = hiltViewModel()
                     val extraHubUiState by extraHubViewModel.uiState.collectAsStateWithLifecycle()
                     var showTabNameDialog by remember { mutableStateOf(false) }
                     var showLogoDialog by remember { mutableStateOf(false) }
                     Box(modifier = Modifier.fillMaxSize()) {
                         LazyColumn(
-                            state = extraHubState,
-                            modifier = Modifier.rowsListDownRecovery(extraHubState),
+                            state = hubListState,
+                            modifier = Modifier.rowsListDownRecovery(hubListState),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             item(key = "extra_hub_tab_name") {
@@ -1726,7 +1931,8 @@ private fun ExtraSettingsContent(
                                     title = stringResource(R.string.extra_settings_addons_title),
                                     subtitle = stringResource(R.string.extra_settings_addons_subtitle),
                                     onClick = { onSelectSection(ExtraSettingsSection.ContentDiscovery) },
-                                    leadingIcon = Icons.Default.Explore
+                                    leadingIcon = Icons.Default.Explore,
+                                    modifier = Modifier.focusRequester(hubContentDiscoveryRowRequester)
                                 )
                             }
                             item(key = "extra_hub_layout") {
@@ -1734,7 +1940,8 @@ private fun ExtraSettingsContent(
                                     title = stringResource(R.string.extra_settings_layout_title),
                                     subtitle = stringResource(R.string.extra_settings_layout_subtitle),
                                     onClick = { onSelectSection(ExtraSettingsSection.Layout) },
-                                    leadingIcon = Icons.Default.GridView
+                                    leadingIcon = Icons.Default.GridView,
+                                    modifier = Modifier.focusRequester(hubLayoutRowRequester)
                                 )
                             }
                             item(key = "extra_hub_integrations") {
@@ -1742,11 +1949,12 @@ private fun ExtraSettingsContent(
                                     title = stringResource(R.string.extra_settings_integrations_title),
                                     subtitle = stringResource(R.string.extra_settings_integrations_subtitle),
                                     onClick = { onSelectSection(ExtraSettingsSection.Integrations) },
-                                    leadingIcon = Icons.Default.Link
+                                    leadingIcon = Icons.Default.Link,
+                                    modifier = Modifier.focusRequester(hubIntegrationsRowRequester)
                                 )
                             }
                         }
-                        SettingsVerticalScrollIndicators(state = extraHubState)
+                        SettingsVerticalScrollIndicators(state = hubListState)
                     }
                     if (showTabNameDialog) {
                         ExtraTabNameDialog(
@@ -1848,11 +2056,10 @@ private fun ExtraSettingsContent(
                         .fillMaxWidth()
                         .weight(1f)
                 ) {
-                    val integrationsState = rememberLazyListState()
                     Box(modifier = Modifier.fillMaxSize()) {
                         LazyColumn(
-                            state = integrationsState,
-                            modifier = Modifier.rowsListDownRecovery(integrationsState),
+                            state = integrationsListState,
+                            modifier = Modifier.rowsListDownRecovery(integrationsListState),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             item(key = "extra_integration_tmdb") {
@@ -1867,32 +2074,36 @@ private fun ExtraSettingsContent(
                                 SettingsActionRow(
                                     title = "MDBList",
                                     subtitle = stringResource(R.string.settings_integration_mdblist_subtitle),
-                                    onClick = { onSelectSection(ExtraSettingsSection.MdbList) }
+                                    onClick = { onSelectSection(ExtraSettingsSection.MdbList) },
+                                    modifier = Modifier.focusRequester(integrationMdbListRowRequester)
                                 )
                             }
                             item(key = "extra_integration_tvdb") {
                                 SettingsActionRow(
                                     title = "TVDB",
                                     subtitle = stringResource(R.string.settings_integration_tvdb_subtitle),
-                                    onClick = { onSelectSection(ExtraSettingsSection.Tvdb) }
+                                    onClick = { onSelectSection(ExtraSettingsSection.Tvdb) },
+                                    modifier = Modifier.focusRequester(integrationTvdbRowRequester)
                                 )
                             }
                             item(key = "extra_integration_animeskip") {
                                 SettingsActionRow(
                                     title = "Anime-Skip",
                                     subtitle = stringResource(R.string.settings_integration_anime_skip_subtitle),
-                                    onClick = { onSelectSection(ExtraSettingsSection.AnimeSkip) }
+                                    onClick = { onSelectSection(ExtraSettingsSection.AnimeSkip) },
+                                    modifier = Modifier.focusRequester(integrationAnimeSkipRowRequester)
                                 )
                             }
                             item(key = "extra_integration_opensubtitles") {
                                 SettingsActionRow(
                                     title = "OpenSubtitles",
                                     subtitle = stringResource(R.string.settings_integration_opensubtitles_subtitle),
-                                    onClick = { onSelectSection(ExtraSettingsSection.OpenSubtitles) }
+                                    onClick = { onSelectSection(ExtraSettingsSection.OpenSubtitles) },
+                                    modifier = Modifier.focusRequester(integrationOpenSubtitlesRowRequester)
                                 )
                             }
                         }
-                        SettingsVerticalScrollIndicators(state = integrationsState)
+                        SettingsVerticalScrollIndicators(state = integrationsListState)
                     }
                 }
             }
@@ -1952,7 +2163,6 @@ private fun LiveTvSettingsContent(
             val liveTvViewModel: com.nuvio.tv.ui.screens.livetv.LiveTvViewModel = hiltViewModel()
             val liveTvUiState by liveTvViewModel.uiState.collectAsStateWithLifecycle()
             val liveTvHubState = rememberLazyListState()
-            val fallbackFocusRequester = remember { FocusRequester() }
             var addPlaylistExpanded by remember { mutableStateOf(false) }
             var editingPlaylist by remember { mutableStateOf<com.nuvio.tv.domain.model.LiveTvPlaylist?>(null) }
             Box(modifier = Modifier.fillMaxSize()) {
@@ -1971,6 +2181,11 @@ private fun LiveTvSettingsContent(
                                 layoutSettingsViewModel.onEvent(
                                     LayoutSettingsEvent.SetLiveTvTabVisible(it)
                                 )
+                            },
+                            modifier = if (initialFocusRequester != null) {
+                                Modifier.focusRequester(initialFocusRequester)
+                            } else {
+                                Modifier
                             }
                         )
                     }
@@ -1992,8 +2207,7 @@ private fun LiveTvSettingsContent(
                                 Icons.Default.ExpandMore
                             } else {
                                 Icons.Default.ChevronRight
-                            },
-                            modifier = Modifier.focusRequester(initialFocusRequester ?: fallbackFocusRequester)
+                            }
                         )
                     }
                     if (addPlaylistExpanded) {
@@ -2104,7 +2318,8 @@ private fun ExtraMDBListSettingsContent(
 @Composable
 private fun EssentialAdvancedSettingsContent(
     experienceModeViewModel: ExperienceModeSettingsViewModel,
-    initialFocusRequester: FocusRequester?
+    initialFocusRequester: FocusRequester?,
+    onExperienceModeChangeConfirmed: () -> Unit = {}
 ) {
     var showConfirmation by remember { mutableStateOf(false) }
 
@@ -2134,7 +2349,10 @@ private fun EssentialAdvancedSettingsContent(
     if (showConfirmation) {
         ExperienceModeConfirmationDialog(
             targetMode = ExperienceMode.ADVANCED,
-            onConfirm = { experienceModeViewModel.setMode(ExperienceMode.ADVANCED) },
+            onConfirm = {
+                experienceModeViewModel.setMode(ExperienceMode.ADVANCED)
+                onExperienceModeChangeConfirmed()
+            },
             onDismiss = { showConfirmation = false }
         )
     }
@@ -2185,23 +2403,43 @@ private fun IntegrationSettingsContent(
     openSubtitlesFocusRequester: FocusRequester,
     autoFocusEnabled: Boolean
 ) {
+    val hubListState = rememberLazyListState()
+    val hubEntryFocusRequester = initialFocusRequester ?: hubFocusRequester
+    val hubTmdbRowRequester = remember { FocusRequester() }
+    val hubMdbListRowRequester = remember { FocusRequester() }
+    val hubTvdbRowRequester = remember { FocusRequester() }
+    val hubAnimeSkipRowRequester = remember { FocusRequester() }
+    val hubOpenSubtitlesRowRequester = remember { FocusRequester() }
+    var hubReturnSection by remember { mutableStateOf<IntegrationSettingsSection?>(null) }
+
     BackHandler(enabled = selectedSection != IntegrationSettingsSection.Hub) {
+        hubReturnSection = selectedSection
         onSelectSection(IntegrationSettingsSection.Hub)
     }
-    val hubEntryFocusRequester = initialFocusRequester ?: hubFocusRequester
 
     LaunchedEffect(selectedSection, autoFocusEnabled) {
         if (!autoFocusEnabled) return@LaunchedEffect
-        val requester = when (selectedSection) {
-            IntegrationSettingsSection.Hub -> hubEntryFocusRequester
-            IntegrationSettingsSection.Debrid -> debridFocusRequester
-            IntegrationSettingsSection.Tmdb -> tmdbFocusRequester
-            IntegrationSettingsSection.MdbList -> mdbListFocusRequester
-            IntegrationSettingsSection.Tvdb -> tvdbFocusRequester
-            IntegrationSettingsSection.AnimeSkip -> animeSkipFocusRequester
-            IntegrationSettingsSection.OpenSubtitles -> openSubtitlesFocusRequester
+        when (selectedSection) {
+            IntegrationSettingsSection.Hub -> {
+                val returnSection = hubReturnSection
+                hubReturnSection = null
+                val (requester, index) = when (returnSection) {
+                    IntegrationSettingsSection.Tmdb -> hubTmdbRowRequester to 1
+                    IntegrationSettingsSection.MdbList -> hubMdbListRowRequester to 2
+                    IntegrationSettingsSection.Tvdb -> hubTvdbRowRequester to 3
+                    IntegrationSettingsSection.AnimeSkip -> hubAnimeSkipRowRequester to 4
+                    IntegrationSettingsSection.OpenSubtitles -> hubOpenSubtitlesRowRequester to 5
+                    else -> hubEntryFocusRequester to 0
+                }
+                focusHubRow(requester, hubListState, index)
+            }
+            IntegrationSettingsSection.Debrid -> focusHubRow(debridFocusRequester)
+            IntegrationSettingsSection.Tmdb -> focusHubRow(tmdbFocusRequester)
+            IntegrationSettingsSection.MdbList -> focusHubRow(mdbListFocusRequester)
+            IntegrationSettingsSection.Tvdb -> focusHubRow(tvdbFocusRequester)
+            IntegrationSettingsSection.AnimeSkip -> focusHubRow(animeSkipFocusRequester)
+            IntegrationSettingsSection.OpenSubtitles -> focusHubRow(openSubtitlesFocusRequester)
         }
-        runCatching { requester.requestFocus() }
     }
 
     when (selectedSection) {
@@ -2220,11 +2458,10 @@ private fun IntegrationSettingsContent(
                         .fillMaxWidth()
                         .weight(1f)
                 ) {
-                    val integrationHubState = rememberLazyListState()
                     Box(modifier = Modifier.fillMaxSize()) {
                         LazyColumn(
-                            state = integrationHubState,
-                            modifier = Modifier.rowsListDownRecovery(integrationHubState),
+                            state = hubListState,
+                            modifier = Modifier.rowsListDownRecovery(hubListState),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             item(key = "integration_hub_debrid") {
@@ -2239,39 +2476,44 @@ private fun IntegrationSettingsContent(
                                 SettingsActionRow(
                                     title = "TMDB",
                                     subtitle = stringResource(R.string.settings_tmdb_subtitle),
-                                    onClick = { onSelectSection(IntegrationSettingsSection.Tmdb) }
+                                    onClick = { onSelectSection(IntegrationSettingsSection.Tmdb) },
+                                    modifier = Modifier.focusRequester(hubTmdbRowRequester)
                                 )
                             }
                             item(key = "integration_hub_mdblist") {
                                 SettingsActionRow(
                                     title = "MDBList",
                                     subtitle = stringResource(R.string.settings_mdblist_subtitle),
-                                    onClick = { onSelectSection(IntegrationSettingsSection.MdbList) }
+                                    onClick = { onSelectSection(IntegrationSettingsSection.MdbList) },
+                                    modifier = Modifier.focusRequester(hubMdbListRowRequester)
                                 )
                             }
                             item(key = "integration_hub_tvdb") {
                                 SettingsActionRow(
                                     title = "TVDB",
                                     subtitle = stringResource(R.string.settings_tvdb_subtitle),
-                                    onClick = { onSelectSection(IntegrationSettingsSection.Tvdb) }
+                                    onClick = { onSelectSection(IntegrationSettingsSection.Tvdb) },
+                                    modifier = Modifier.focusRequester(hubTvdbRowRequester)
                                 )
                             }
                             item(key = "integration_hub_animeskip") {
                                 SettingsActionRow(
                                     title = "Anime-Skip",
                                     subtitle = stringResource(R.string.settings_animeskip_subtitle),
-                                    onClick = { onSelectSection(IntegrationSettingsSection.AnimeSkip) }
+                                    onClick = { onSelectSection(IntegrationSettingsSection.AnimeSkip) },
+                                    modifier = Modifier.focusRequester(hubAnimeSkipRowRequester)
                                 )
                             }
                             item(key = "integration_hub_opensubtitles") {
                                 SettingsActionRow(
                                     title = "OpenSubtitles",
                                     subtitle = stringResource(R.string.settings_opensubtitles_subtitle),
-                                    onClick = { onSelectSection(IntegrationSettingsSection.OpenSubtitles) }
+                                    onClick = { onSelectSection(IntegrationSettingsSection.OpenSubtitles) },
+                                    modifier = Modifier.focusRequester(hubOpenSubtitlesRowRequester)
                                 )
                             }
                         }
-                        SettingsVerticalScrollIndicators(state = integrationHubState)
+                        SettingsVerticalScrollIndicators(state = hubListState)
                     }
                 }
             }

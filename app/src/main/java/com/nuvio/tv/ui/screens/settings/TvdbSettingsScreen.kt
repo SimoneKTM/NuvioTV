@@ -26,6 +26,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -99,7 +100,18 @@ private fun TvdbSettingsContentShared(
     val uiState by controller.uiState.collectAsStateWithLifecycle()
     var showApiKeyDialog by remember { mutableStateOf(false) }
     var showLanguageDialog by remember { mutableStateOf(false) }
-    val enrichmentControlsEnabled = uiState.enabled && uiState.apiKey.isNotBlank()
+    val hasApiKey = uiState.apiKey.isNotBlank()
+    val enrichmentControlsEnabled = uiState.enabled && hasApiKey
+
+    // Il toggle iniziale non è focalizzabile senza chiave API: in quel caso il
+    // focus d'ingresso va sulla riga "Chiave API TVDB" (sempre focalizzabile).
+    LaunchedEffect(initialFocusRequester, hasApiKey) {
+        val requester = initialFocusRequester ?: return@LaunchedEffect
+        repeat(3) {
+            if (runCatching { requester.requestFocus() }.getOrDefault(false)) return@LaunchedEffect
+            withFrameNanos { }
+        }
+    }
 
     Column(
         verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -127,12 +139,12 @@ private fun TvdbSettingsContentShared(
                             title = stringResource(R.string.tvdb_enable_title),
                             subtitle = stringResource(R.string.tvdb_enable_subtitle),
                             checked = uiState.enabled,
-                            enabled = uiState.apiKey.isNotBlank(),
+                            enabled = hasApiKey,
                             onToggle = { controller.onEvent(TvdbSettingsEvent.ToggleEnabled(!uiState.enabled)) },
                             modifier = Modifier
                                 .padding(top = NuvioTheme.spacing.xxs)
                                 .then(
-                                    if (initialFocusRequester != null) {
+                                    if (initialFocusRequester != null && hasApiKey) {
                                         Modifier.focusRequester(initialFocusRequester)
                                     } else {
                                         Modifier
@@ -146,7 +158,12 @@ private fun TvdbSettingsContentShared(
                             title = stringResource(R.string.tvdb_api_key_title),
                             subtitle = stringResource(R.string.tvdb_api_key_subtitle),
                             value = maskApiKey(uiState.apiKey, stringResource(R.string.tvdb_not_set)),
-                            onClick = { showApiKeyDialog = true }
+                            onClick = { showApiKeyDialog = true },
+                            modifier = if (initialFocusRequester != null && !hasApiKey) {
+                                Modifier.focusRequester(initialFocusRequester)
+                            } else {
+                                Modifier
+                            }
                         )
                     }
 
@@ -156,7 +173,7 @@ private fun TvdbSettingsContentShared(
                             subtitle = stringResource(R.string.tvdb_language_subtitle),
                             value = uiState.language.ifBlank { "en" },
                             onClick = { showLanguageDialog = true },
-                            enabled = uiState.apiKey.isNotBlank()
+                            enabled = hasApiKey
                         )
                     }
 
