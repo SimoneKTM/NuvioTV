@@ -27,6 +27,12 @@
 -keep class com.nuvio.tv.data.local.LatestReleaseMonthStore { *; }
 -keep class com.nuvio.tv.data.local.LatestReleaseMonthStore$* { *; }
 
+# Stesso identico motivo per lo snapshot persistente del Calendario
+# (CalendarSnapshotStore): senza questa regola il file scritto alla chiusura
+# diventa illeggibile al riavvio e il calendario perde la cache a ogni avvio.
+-keep class com.nuvio.tv.data.local.CalendarSnapshotStore { *; }
+-keep class com.nuvio.tv.data.local.CalendarSnapshotStore$* { *; }
+
 # ── Retrofit ───────────────────────────────────────────────────────────────────
 # Keep generic signatures for Retrofit service methods
 -keepattributes Signature

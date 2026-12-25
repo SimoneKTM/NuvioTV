@@ -240,18 +240,22 @@ private const val SIDEBAR_AUTO_COLLAPSE_DELAY_MS = 4_000L
 /** Finestra per il secondo BACK di conferma dell'uscita (stile Netflix). */
 private const val EXIT_CONFIRM_WINDOW_MS = 2_500L
 
-// Fluid Mode: the short holds tuned for a Fire TV stick.
-private const val MIN_STARTUP_SPLASH_FLUID_MS = 1_500L
+// Fluid Mode: the short holds tuned for a Fire TV stick (usati per i cambi
+// profilo dentro la stessa sessione).
 private const val MIN_POST_PROFILE_LOADING_FLUID_MS = 300L
 
-// Classic (Fluid Mode off): the holds of the build before the speed-ups.
-private const val MIN_STARTUP_SPLASH_MS = 5_000L
+// Classic (Fluid Mode off).
 private const val MIN_POST_PROFILE_LOADING_MS = 600L
 
-// First launch: the black splash stays up until the whole startup preload has
-// finished (rows, images, trailers saved on disk) and at least this long; every
-// later launch is the fast warm path above.
-private const val MIN_STARTUP_SPLASH_FIRST_RUN_MS = 15_000L
+// Avvio: la verifica delta di liste e poster parte all'apertura del processo.
+// L'attesa normale concordata (~30 s) è divisa in due schermate di caricamento:
+// 15 s sulla splash iniziale (prima della scelta profilo) + 15 s sulla
+// schermata di caricamento dopo la scelta del profilo. Vale anche per il
+// primo avvio, dove poi il caricamento post-profilo prosegue fino a 10 minuti
+// per completare l'enrichment.
+private const val STARTUP_SPLASH_HOLD_MS = 15_000L
+private const val NORMAL_POST_PROFILE_LOADING_MS = 15_000L
+private const val MIN_STARTUP_SPLASH_FIRST_RUN_MS = STARTUP_SPLASH_HOLD_MS
 
 /**
  * Scala globale dell'UI (tutta l'app): riduce insieme font e card.
@@ -543,6 +547,9 @@ class MainActivity : ComponentActivity() {
             var onboardingProfileSyncInProgress by remember { mutableStateOf(false) }
             var splashMinElapsed by rememberSaveable { mutableStateOf(false) }
             var postProfileMinElapsed by rememberSaveable { mutableStateOf(false) }
+            // Distingue la prima scelta profilo dell'avvio (attesa 15+15) dai
+            // cambi profilo successivi nella stessa sessione (attesa breve).
+            var initialProfileSelectionDone by rememberSaveable { mutableStateOf(false) }
             val hasSeenAuthQrFlow = remember(appOnboardingDataStore) {
                 appOnboardingDataStore.hasSeenAuthQrOnFirstLaunch.map<Boolean, Boolean?> { it }
             }
@@ -556,18 +563,18 @@ class MainActivity : ComponentActivity() {
             }
             val firstHomeReadyDone by startupWarmupPreferences.firstHomeReadyDone.collectAsState(initial = null)
             LaunchedEffect(firstHomeReadyDone) {
-                when {
-                    // Primo avvio: splash lungo (il precaricamento gira dietro),
-                    // poi il caricamento post-profilo resta finché non è pronto tutto.
-                    firstHomeReadyDone == false -> {
+                when (firstHomeReadyDone) {
+                    // Primo avvio/cache vuota e avvio normale: 15 s di splash
+                    // iniziale (dove gira la verifica delta + poster). Dopo la
+                    // scelta profilo il caricamento prosegue fino a
+                    // homePreloadReady (10 minuti al primo avvio, 15 s minimi
+                    // in più nell'avvio normale).
+                    false -> {
                         delay(MIN_STARTUP_SPLASH_FIRST_RUN_MS)
                         splashMinElapsed = true
                     }
-                    firstHomeReadyDone == true -> {
-                        delay(
-                            if (fluidModeState.isEnabled()) MIN_STARTUP_SPLASH_FLUID_MS
-                            else MIN_STARTUP_SPLASH_MS
-                        )
+                    true -> {
+                        delay(STARTUP_SPLASH_HOLD_MS)
                         splashMinElapsed = true
                     }
                     else -> Unit // flag ancora in lettura: si rilancia appena è noto
@@ -576,10 +583,20 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(hasSelectedProfileThisSession) {
                 if (hasSelectedProfileThisSession) {
                     postProfileMinElapsed = false
-                    delay(
-                        if (fluidModeState.isEnabled()) MIN_POST_PROFILE_LOADING_FLUID_MS
-                        else MIN_POST_PROFILE_LOADING_MS
-                    )
+                    val firstSelection = !initialProfileSelectionDone
+                    val holdMs = when {
+                        // Prima scelta profilo dell'avvio normale: seconda metà
+                        // dell'attesa (altri 15 s) sulla schermata di caricamento.
+                        firstSelection && firstHomeReadyDone != false -> NORMAL_POST_PROFILE_LOADING_MS
+                        // Primo avvio/cache vuota: qui comanda homePreloadReady
+                        // (fino a 10 minuti per l'enrichment).
+                        firstSelection -> 0L
+                        // Cambi profilo successivi: attesa breve come prima.
+                        fluidModeState.isEnabled() -> MIN_POST_PROFILE_LOADING_FLUID_MS
+                        else -> MIN_POST_PROFILE_LOADING_MS
+                    }
+                    if (holdMs > 0L) delay(holdMs)
+                    initialProfileSelectionDone = true
                     postProfileMinElapsed = true
                 } else {
                     postProfileMinElapsed = false

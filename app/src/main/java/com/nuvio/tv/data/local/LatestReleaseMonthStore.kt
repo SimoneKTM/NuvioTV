@@ -21,7 +21,22 @@ internal class LatestReleaseMonthStore(
     internal data class Snapshot(
         val monthKey: String? = null,
         val savedAtMs: Long = 0L,
+        /**
+         * true = include già l'enrichment con artwork. Un checkpoint salvato
+         * prima dell'enrichment ha false: viene servito subito ma non blocca
+         * la rete, così l'arricchimento può completarsi e sovrascriverlo.
+         */
+        val enriched: Boolean = false,
         val items: List<Entry> = emptyList()
+    )
+
+    /** Snapshot valido, con la lista già convertita in [CalendarItem]. */
+    internal data class Loaded(
+        val monthKey: String,
+        val savedAtMs: Long,
+        /** false = checkpoint pre-enrichment: servire ma far ripartire la rete. */
+        val enriched: Boolean,
+        val items: List<CalendarItem>
     )
 
     internal data class Entry(
@@ -41,12 +56,19 @@ internal class LatestReleaseMonthStore(
     @Volatile
     private var cached: Snapshot? = null
 
-    fun load(monthKey: String): List<CalendarItem>? {
+    fun load(monthKey: String): Loaded? {
         cached?.let { snapshot ->
             if (snapshot.monthKey == monthKey) {
                 // La conversione può esplodere (vedi catch qui sotto): non deve
                 // mai propagarsi, altrimenti muore tutto il flusso del mese.
-                runCatching { snapshot.toItems() }.getOrNull()?.let { return it }
+                runCatching { snapshot.toItems() }.getOrNull()?.let { items ->
+                    return Loaded(
+                        monthKey = snapshot.monthKey.orEmpty(),
+                        savedAtMs = snapshot.savedAtMs,
+                        enriched = snapshot.enriched,
+                        items = items
+                    )
+                }
                 cached = null
             }
         }
@@ -60,7 +82,14 @@ internal class LatestReleaseMonthStore(
             val snapshot = gson.fromJson(file.readText(), Snapshot::class.java)
                 ?: return null
             if (snapshot.monthKey != monthKey) return null
-            snapshot.toItems().also { cached = snapshot }
+            val items = snapshot.toItems()
+            cached = snapshot
+            Loaded(
+                monthKey = snapshot.monthKey.orEmpty(),
+                savedAtMs = snapshot.savedAtMs,
+                enriched = snapshot.enriched,
+                items = items
+            )
         } catch (e: Exception) {
             Log.w(TAG, "Month snapshot unreadable, deleting file: $e")
             cached = null
@@ -69,11 +98,17 @@ internal class LatestReleaseMonthStore(
         }
     }
 
-    fun save(monthKey: String, items: List<CalendarItem>) {
+    /**
+     * @param enriched false per il checkpoint pre-enrichment: la riga viene
+     * servita subito ma non blocca la rete, così l'arricchimento può
+     * completarsi e sovrascriverla con [enriched]=true.
+     */
+    fun save(monthKey: String, items: List<CalendarItem>, enriched: Boolean) {
         try {
             val snapshot = Snapshot(
                 monthKey = monthKey,
                 savedAtMs = System.currentTimeMillis(),
+                enriched = enriched,
                 items = items.map { item ->
                     Entry(
                         meta = item.meta,

@@ -15,6 +15,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -42,6 +43,11 @@ class HomeImagePreloader @Inject constructor(
         // less CPU contention against the UI thread.
         private const val MAX_IMAGES = 120
         private const val CONCURRENCY = 2
+        // Un singolo host lento non deve bloccare tutta la coda (OkHttp ha
+        // readTimeout 30s, più del budget del gate di avvio): oltre questa
+        // soglia la richiesta di warm-up viene saltata e la card la caricherà
+        // normalmente quando serve.
+        private const val PER_REQUEST_TIMEOUT_MS = 8_000L
         private const val PREFETCH_WIDTH_PX = 300
         private const val PREFETCH_HEIGHT_PX = 450
         private const val WARM_MEMORY_KEY_PREFIX = "warm_"
@@ -52,7 +58,7 @@ class HomeImagePreloader @Inject constructor(
      * non sono ancora pronte (la fase viene riprovata); se il warm-up cataloghi è
      * finito senza righe non c'è nulla da fare e ritorna true.
      */
-    suspend fun warmImages(): Boolean = withContext(Dispatchers.IO) {
+    suspend fun warmImages(concurrency: Int = CONCURRENCY): Boolean = withContext(Dispatchers.IO) {
         val rows = catalogRepository.firstPageRows()
         if (rows.isEmpty()) {
             return@withContext catalogRepository.warmComplete.value
@@ -69,7 +75,7 @@ class HomeImagePreloader @Inject constructor(
             }
         }
         if (urls.isEmpty()) return@withContext true
-        warmTargets(urls.toList(), "catalog")
+        warmTargets(urls.toList(), "catalog", concurrency)
     }
 
     /**
@@ -77,39 +83,58 @@ class HomeImagePreloader @Inject constructor(
      * riga "Ultimi uscite", che ha priorità assoluta sulle immagini di catalogo:
      * la prima riga che l'utente apre dopo la home deve essere già pronta.
      */
-    suspend fun warmUrls(urls: Collection<String>, label: String): Boolean = withContext(Dispatchers.IO) {
+    suspend fun warmUrls(
+        urls: Collection<String>,
+        label: String,
+        concurrency: Int = CONCURRENCY
+    ): Boolean = withContext(Dispatchers.IO) {
         val targets = urls.filter { it.isNotBlank() }.distinct().take(MAX_IMAGES)
         if (targets.isEmpty()) return@withContext true
-        warmTargets(targets, label)
+        warmTargets(targets, label, concurrency)
     }
 
-    private suspend fun warmTargets(targets: List<String>, label: String): Boolean {
+    private suspend fun warmTargets(
+        targets: List<String>,
+        label: String,
+        concurrency: Int
+    ): Boolean {
         val imageLoader = context.imageLoader
-        val semaphore = Semaphore(CONCURRENCY)
+        val semaphore = Semaphore(concurrency.coerceAtLeast(1))
+        val timedOut = java.util.concurrent.atomic.AtomicInteger(0)
         coroutineScope {
             targets.map { url ->
                 async {
                     semaphore.withPermit {
-                        runCatching {
-                            val key = WARM_MEMORY_KEY_PREFIX + url
-                            imageLoader.execute(
-                                ImageRequest.Builder(context)
-                                    .data(url)
-                                    .memoryCacheKey(key)
-                                    .size(PREFETCH_WIDTH_PX, PREFETCH_HEIGHT_PX)
-                                    .crossfade(false)
-                                    .build()
-                            )
-                            // Libera subito la memoria: il file resta nella cache disco.
-                            imageLoader.memoryCache?.remove(MemoryCache.Key(key))
-                        }.onFailure {
-                            Log.d(TAG, "Warm image failed url=$url ${it.message}")
+                        val completed = withTimeoutOrNull(PER_REQUEST_TIMEOUT_MS) {
+                            try {
+                                val key = WARM_MEMORY_KEY_PREFIX + url
+                                imageLoader.execute(
+                                    ImageRequest.Builder(context)
+                                        .data(url)
+                                        .memoryCacheKey(key)
+                                        .size(PREFETCH_WIDTH_PX, PREFETCH_HEIGHT_PX)
+                                        .crossfade(false)
+                                        .build()
+                                )
+                                // Libera subito la memoria: il file resta nella cache disco.
+                                imageLoader.memoryCache?.remove(MemoryCache.Key(key))
+                                true
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Log.d(TAG, "Warm image failed url=$url ${e.message}")
+                                false
+                            }
+                        }
+                        if (completed == null) {
+                            timedOut.incrementAndGet()
+                            Log.d(TAG, "Warm image timeout url=$url")
                         }
                     }
                 }
             }.awaitAll()
         }
-        Log.d(TAG, "Warmed ${targets.size} $label images")
+        Log.d(TAG, "Warmed ${targets.size - timedOut.get()}/${targets.size} $label images (timeouts=${timedOut.get()})")
         return true
     }
 }

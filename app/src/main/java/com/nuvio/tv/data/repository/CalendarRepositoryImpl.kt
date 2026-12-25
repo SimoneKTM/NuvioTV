@@ -7,6 +7,7 @@ import com.nuvio.tv.core.tmdb.TmdbEnrichment
 import com.nuvio.tv.core.tmdb.TmdbMetadataService
 import com.nuvio.tv.core.tmdb.TmdbService
 import com.nuvio.tv.data.local.AnimeTvdbSettingsDataStore
+import com.nuvio.tv.data.local.CalendarSnapshotStore
 import com.nuvio.tv.data.local.LatestReleaseMonthStore
 import com.nuvio.tv.data.local.MDBListSettingsDataStore
 import com.nuvio.tv.data.local.TmdbSettingsDataStore
@@ -39,12 +40,12 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
@@ -58,6 +59,7 @@ import java.time.LocalDate
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Named
 import javax.inject.Singleton
@@ -92,6 +94,9 @@ class CalendarRepositoryImpl @Inject constructor(
         private const val EXTERNAL_ENRICHMENT_TIMEOUT_MS = 10_000L
         // Trakt calendars documented maximum is 33 days.
         private const val TRAKT_MAX_DAYS = 33
+        // Massimo tempo d'attesa di un fetch avviato da un altro flusso
+        // quando non ci sono ancora dati locali da mostrare.
+        private const val IN_FLIGHT_WAIT_MS = 60_000L
 
         // How long a successful shared calendar fetch may be reused by another
         // caller that starts right after it finished (warmUp vs Home's observer).
@@ -101,12 +106,44 @@ class CalendarRepositoryImpl @Inject constructor(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val cachedItems = MutableStateFlow<List<CalendarItem>>(emptyList())
     private val cachedMonthItems = MutableStateFlow<List<CalendarItem>>(emptyList())
+    private val _warmComplete = MutableStateFlow(false)
+    override val warmComplete: StateFlow<Boolean> = _warmComplete
 
     // Snapshot su disco della riga "Ultime Uscite" (vedi getMonthReleaseItems):
-    // paint istantaneo alla prossima sessione senza attendere Trakt.
+    // cache permanente della lista già shaping+enriched, dipinta in pochi
+    // millisecondi all'avvio e verificata con delta prima della Home.
     private val monthSnapshotStore = LatestReleaseMonthStore(
         File(context.filesDir, "latest_release_month.json")
     )
+    // Snapshot su disco della lista principale (33 giorni): cache permanente
+    // della lista già filtrata, ordinata e arricchita.
+    private val calendarSnapshotStore = CalendarSnapshotStore(
+        File(context.filesDir, "calendar_snapshot.json")
+    )
+    // true = il contenuto in memoria include già l'artwork completo
+    // (addon/TMDB/MDBList/TVDB). false = checkpoint pre-enrichment da
+    // completare (viene servito subito ma la verifica riprende).
+    @Volatile
+    private var calendarEnriched = false
+    @Volatile
+    private var monthEnriched = false
+    // Verifica di avvio già completata in questa sessione: riaperture di
+    // Home/Calendario non tornano in rete finché il processo resta vivo.
+    // All'avvio del processo successivo si verifica di nuovo (delta).
+    @Volatile
+    private var calendarVerifiedThisSession = false
+    @Volatile
+    private var monthVerifiedThisSession = false
+    // true mentre un flusso sta già verificando/arricchendo: gli altri si
+    // limitano a servire i dati disponibili invece di ripetere il round-trip
+    // Trakt (al boot Home, "Ultime Uscite" e Calendario partono insieme).
+    private val calendarFetchInFlight = AtomicBoolean(false)
+    private val monthFetchInFlight = AtomicBoolean(false)
+    // Tick incrementato quando la verifica in corso finisce: chi aspettava
+    // (es. riapertura scheda dopo la finestra di avvio) si risveglia e
+    // rilegge la cache aggiornata.
+    private val calendarVerifyTick = MutableStateFlow(0L)
+    private val monthVerifyTick = MutableStateFlow(0L)
     // Attempted-once set (like LibraryRepositoryImpl.enrichedAddonIds) so we
     // don't re-query addons for items that already succeeded or failed.
     private val enrichedAddonIds = ConcurrentHashMap.newKeySet<String>()
@@ -128,17 +165,36 @@ class CalendarRepositoryImpl @Inject constructor(
     )
 
     override fun warmUp() {
-        if (warmUpJob?.isActive == true) return
+        if (warmUpJob != null) return
+        _warmComplete.value = false
         warmUpJob = scope.launch {
             try {
-                getCalendarItems().collect { items ->
-                    cachedItems.value = items
+                // Verifica all'avvio di entrambe le liste in parallelo: quando
+                // entrambe hanno finito (delta applicato + enrichment dei soli
+                // nuovi/cambiati, oppure zero lavoro se identiche) il gate di
+                // avvio può mostrare la Home già completa.
+                coroutineScope {
+                    launch { getCalendarItems().collect { } }
+                    launch { getMonthReleaseItems().collect { } }
                 }
-            } catch (_: CancellationException) {
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.w(TAG, "warmUp failed: ${e.message}")
+            } finally {
+                _warmComplete.value = true
             }
         }
+    }
+
+    override fun cachedMonthReleaseItems(): List<CalendarItem> {
+        val today = LocalDate.now()
+        return buildLatestReleaseItems(
+            monthItems = cachedMonthItems.value,
+            calendarItems = cachedItems.value,
+            monthStart = today.withDayOfMonth(1),
+            today = today
+        )
     }
 
     /**
@@ -210,164 +266,343 @@ class CalendarRepositoryImpl @Inject constructor(
         }
 
     override fun getCalendarItems(): Flow<List<CalendarItem>> = flow {
-        val cached = cachedItems.value
-        if (cached.isNotEmpty()) {
-            emit(cached)
-        }
-
         val today = LocalDate.now()
         val todayStr = today.format(DateTimeFormatter.ISO_LOCAL_DATE)
+        var lastEmitted: List<CalendarItem>? = null
 
-        val allItems = mutableListOf<CalendarItem>()
-        var fetchFailed = false
-
-        try {
-            // extended=full returns images on /calendars/*/media (fullimages
-            // returns none). Trakt image URLs are scheme-less media.trakt.tv
-            // paths — traktBest* helpers normalize them to https.
-            val fetch = fetchCalendarShared(startDate = todayStr, days = TRAKT_MAX_DAYS)
-            if (fetch.success) {
-                Log.d(TAG, "Trakt calendar media: ${fetch.items.size} items")
-
-                for (item in fetch.items) {
-                    val calendarItem = item.toCalendarItem() ?: continue
-                    allItems.add(calendarItem)
+        // 1. Cache permanente: memoria, poi disco. Si dipinge sempre subito,
+        //    senza scadenze né round-trip di rete.
+        val memory = cachedItems.value
+        if (memory.isNotEmpty()) {
+            emit(memory)
+            lastEmitted = memory
+        } else {
+            val language = currentSnapshotLanguage()
+            val snapshot = runCatching { calendarSnapshotStore.load(language) }.getOrNull()
+            if (snapshot != null) {
+                val windowed = snapshot.items.filter { item ->
+                    val date = item.releaseDate ?: return@filter false
+                    // Stesso filtro della rete: gli item scaduti di uno
+                    // snapshot vecchio non devono restare in vista.
+                    !date.isBefore(today.minusDays(1))
                 }
-            } else {
-                fetchFailed = true
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            fetchFailed = true
-            Log.e(TAG, "Failed to fetch Trakt calendar media", e)
-        }
-
-        if (fetchFailed) {
-            // Keep whatever cache the UI is already showing instead of
-            // overwriting it with an empty list (which forced an infinite spinner).
-            if (cached.isNotEmpty()) {
-                return@flow
-            }
-            throw IllegalStateException("Trakt calendar request failed")
-        }
-
-        val filteredItems = distinctCalendarItems(
-            allItems.filter { item ->
-                val date = item.releaseDate ?: return@filter false
-                // Trakt dates are UTC; keep yesterday-UTC items so Italian
-                // evenings around midnight are not dropped.
-                !date.isBefore(today.minusDays(1))
-            }
-        )
-            .sortedWith(compareBy({ it.releaseDate }, { it.meta.name.lowercase() }, { it.episodeLabel ?: "" }, { it.meta.id }))
-
-        Log.d(TAG, "Calendar: ${filteredItems.size} items after filtering (${allItems.size} raw)")
-
-        cachedItems.value = filteredItems
-        emit(filteredItems)
-
-        // Addon metadata only — same source as Library / Home / Anime / Extra.
-        // Uses MetaRepository's shared addonMetaCache so data already saved
-        // while browsing other tabs is returned instantly. Then external
-        // TMDB/MDBList/TVDB like the Anime tab (Trakt still owns dates).
-        val addonEnrichedItems = enrichItemsWithAddonData(filteredItems)
-        cachedItems.value = addonEnrichedItems
-        emit(addonEnrichedItems)
-    }.flowOn(Dispatchers.IO)
-
-    override fun getMonthReleaseItems(): Flow<List<CalendarItem>> = flow {
-        val monthStart = LocalDate.now().withDayOfMonth(1)
-        val today = LocalDate.now()
-        val cached = cachedMonthItems.value
-        if (cached.isNotEmpty()) {
-            emitAll(
-                getCalendarItems().map { calendarItems ->
-                    buildLatestReleaseItems(
-                        monthItems = cached,
-                        calendarItems = calendarItems,
-                        monthStart = monthStart,
-                        today = today
+                if (windowed.isNotEmpty()) {
+                    cachedItems.value = windowed
+                    calendarEnriched = snapshot.enriched
+                    emit(windowed)
+                    lastEmitted = windowed
+                    Log.d(
+                        TAG,
+                        "Calendar snapshot loaded from disk windowStart=${snapshot.windowStart} " +
+                            "items=${windowed.size} enriched=${snapshot.enriched} " +
+                            "ageMs=${System.currentTimeMillis() - snapshot.savedAtMs}"
                     )
                 }
-            )
+            }
+        }
+
+        // 2. Verifica già completata in questa sessione: nessun'altra rete.
+        //    Riaprire Home/Calendario serve solo la cache permanente.
+        if (calendarVerifiedThisSession) return@flow
+
+        // 3. Un altro flusso sta verificando in questo momento: con dati
+        //    locali si serve subito la cache; senza dati si attende l'esito.
+        if (!calendarFetchInFlight.compareAndSet(false, true)) {
+            val tick = calendarVerifyTick.value
+            val finished = withTimeoutOrNull(IN_FLIGHT_WAIT_MS) {
+                calendarVerifyTick.first { it != tick }
+            } != null
+            if (lastEmitted == null || finished) {
+                val current = cachedItems.value
+                if (current.isNotEmpty() && current != lastEmitted) emit(current)
+            }
             return@flow
         }
 
-        // Snapshot su disco: la riga "Ultime Uscite" dipinge in pochi
-        // secondi anche a primo avvio, senza attendere il round-trip Trakt
-        // del mese (~15-25s su una Stick); il fetch di rete qui sotto la
-        // aggiorna in background con dati freschi.
-        val monthKey = monthStart.toString()
-        monthSnapshotStore.load(monthKey)?.let { snapshotItems ->
-            if (snapshotItems.isNotEmpty()) emit(snapshotItems)
-        }
+        // 4. Questa raccolta esegue la verifica di avvio: fetch fresco, poi
+        //    confronto con la cache.
+        //    - lista identica  → ZERO lavoro (nessuna riscrittura, nessun save)
+        //    - lista diversa   → delta con riuso artwork per gli item invariati
+        //      ed enrichment solo per i nuovi/cambiati, commit atomico.
+        try {
+            if (calendarVerifiedThisSession) {
+                val current = cachedItems.value
+                if (current.isNotEmpty() && current != lastEmitted) emit(current)
+                return@flow
+            }
 
-        // The month calendar and the regular 33-day calendar used to run one after
-        // the other, so the "Ultime Uscite" row only existed after two serial Trakt
-        // round trips and always popped in after every catalog row. Run them in
-        // parallel and paint as soon as the month half is ready ÔÇö that fetch alone
-        // already holds this month's releases.
-        var rawMonth: List<CalendarItem> = emptyList()
-        coroutineScope {
-            val monthItems = async {
-                try {
-                    fetchMonthItems(monthStart)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.w(TAG, "Month releases fetch failed: ${e.message}")
-                    emptyList()
+            val allItems = mutableListOf<CalendarItem>()
+            var fetchFailed = false
+            try {
+                // extended=full returns images on /calendars/*/media (fullimages
+                // returns none). Trakt image URLs are scheme-less media.trakt.tv
+                // paths — traktBest* helpers normalize them to https.
+                val fetch = fetchCalendarShared(startDate = todayStr, days = TRAKT_MAX_DAYS)
+                if (fetch.success) {
+                    Log.d(TAG, "Trakt calendar media: ${fetch.items.size} items")
+                    for (item in fetch.items) {
+                        item.toCalendarItem()?.let { allItems.add(it) }
+                    }
+                } else {
+                    fetchFailed = true
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                fetchFailed = true
+                Log.e(TAG, "Failed to fetch Trakt calendar media", e)
+            }
+
+            if (fetchFailed) {
+                // Keep whatever cache the UI is already showing instead of
+                // overwriting it with an empty list. La verifica non viene
+                // marcata: un accesso successivo può riprovare.
+                Log.w(TAG, "Trakt calendar media failed — keeping cache items=${cachedItems.value.size}")
+                if (cachedItems.value.isNotEmpty()) return@flow
+                throw IllegalStateException("Trakt calendar request failed")
+            }
+
+            val filteredItems = distinctCalendarItems(
+                allItems.filter { item ->
+                    val date = item.releaseDate ?: return@filter false
+                    // Trakt dates are UTC; keep yesterday-UTC items so Italian
+                    // evenings around midnight are not dropped.
+                    !date.isBefore(today.minusDays(1))
+                }
+            ).sortedWith(compareBy({ it.releaseDate }, { it.meta.name.lowercase() }, { it.episodeLabel ?: "" }, { it.meta.id }))
+
+            Log.d(TAG, "Calendar: ${filteredItems.size} items after filtering (${allItems.size} raw)")
+
+            val previous = cachedItems.value
+            val previousEnriched = calendarEnriched
+            val unchanged = previous.isNotEmpty() && previousEnriched &&
+                previous.map { calendarBaseKey(it) } == filteredItems.map { calendarBaseKey(it) }
+            if (unchanged) {
+                Log.d(TAG, "Calendar delta unchanged items=${filteredItems.size} — zero work")
+                calendarVerifiedThisSession = true
+                return@flow
+            }
+
+            // Delta: riuso dell'artwork già arricchito per gli item con la
+            // stessa firma (id + data + episodio); enrichment addon/esterno
+            // solo per i nuovi o cambiati. Commit atomico in un colpo solo.
+            val previousByKey = if (previousEnriched) previous.associateBy { calendarBaseKey(it) } else emptyMap()
+            val reusedKeys = HashSet<String>()
+            val merged = filteredItems.map { raw ->
+                val key = calendarBaseKey(raw)
+                val prev = previousByKey[key]
+                if (prev != null) {
+                    reusedKeys.add(key)
+                    mergeCalendarDeltaArtwork(raw, prev)
+                } else raw
+            }
+            Log.d(TAG, "Calendar delta applied items=${merged.size} reused=${reusedKeys.size} toEnrich=${merged.size - reusedKeys.size}")
+            cachedItems.value = merged
+            calendarEnriched = false
+            emit(merged)
+            lastEmitted = merged
+
+            // Checkpoint solo quando non esiste ancora uno snapshot completo
+            // (primo avvio/cache vuota o checkpoint precedente): altrimenti si
+            // preserva lo snapshot vecchio finché l'enrichment non finisce.
+            val checkpointLanguage = currentSnapshotLanguage()
+            if (!previousEnriched) {
+                runCatching {
+                    calendarSnapshotStore.save(checkpointLanguage, todayStr, merged, enriched = false)
+                }.onFailure {
+                    Log.w(TAG, "Calendar checkpoint save failed: ${it.message}")
+                }
+                Log.d(TAG, "Calendar checkpoint saved language=$checkpointLanguage windowStart=$todayStr items=${merged.size}")
+            }
+
+            // Addon metadata only — same source as Library / Home / Anime / Extra.
+            // Uses MetaRepository's shared addonMetaCache so data already saved
+            // while browsing other tabs is returned instantly. Then external
+            // TMDB/MDBList/TVDB like the Anime tab (Trakt still owns dates).
+            val addonEnrichedItems = enrichItemsWithAddonData(merged, skipKeys = reusedKeys)
+            cachedItems.value = addonEnrichedItems
+            calendarEnriched = true
+            calendarVerifiedThisSession = true
+            emit(addonEnrichedItems)
+
+            // Snapshot su disco della lista arricchita: base permanente e
+            // termine di confronto del prossimo avvio. language cattura la
+            // lingua TMDB usata dall'enrichment: un cambio di lingua lo
+            // invalida invece di mostrare metadati vecchi.
+            val snapshotLanguage = currentSnapshotLanguage()
+            runCatching {
+                calendarSnapshotStore.save(snapshotLanguage, todayStr, addonEnrichedItems, enriched = true)
+            }.onFailure {
+                Log.w(TAG, "Calendar snapshot save failed: ${it.message}")
+            }
+            Log.d(TAG, "Calendar snapshot saved language=$snapshotLanguage windowStart=$todayStr items=${addonEnrichedItems.size}")
+        } finally {
+            calendarFetchInFlight.set(false)
+            calendarVerifyTick.update { it + 1 }
+        }
+    }.flowOn(Dispatchers.IO)
+
+    /** Lingua TMDB corrente, per chiave dello snapshot del calendario. */
+    private suspend fun currentSnapshotLanguage(): String = runCatching {
+        tmdbSettingsDataStore.settings.first().language
+    }.getOrDefault("")
+
+    override fun getMonthReleaseItems(): Flow<List<CalendarItem>> = flow {
+        val today = LocalDate.now()
+        val monthStart = today.withDayOfMonth(1)
+        val monthKey = monthStart.toString()
+        var lastEmitted: List<CalendarItem>? = null
+
+        // 1. Cache permanente: memoria, poi disco. La riga viene dipinta
+        //    subito (calendario mese + prossimi giorni già noti).
+        if (cachedMonthItems.value.isEmpty()) {
+            monthSnapshotStore.load(monthKey)?.let { snapshot ->
+                if (snapshot.items.isNotEmpty()) {
+                    cachedMonthItems.value = snapshot.items
+                    monthEnriched = snapshot.enriched
+                    Log.d(
+                        TAG,
+                        "Month snapshot loaded from disk monthKey=$monthKey items=${snapshot.items.size} " +
+                            "enriched=${snapshot.enriched} ageMs=${System.currentTimeMillis() - snapshot.savedAtMs}"
+                    )
                 }
             }
-            merge(
-                flow {
-                    val month = monthItems.await()
-                    if (month.isNotEmpty()) emit(month)
-                }.map { month ->
-                    buildLatestReleaseItems(
-                        monthItems = month,
-                        calendarItems = emptyList(),
-                        monthStart = monthStart,
-                        today = today
-                    )
-                },
-                getCalendarItems().map { calendarItems ->
-                    buildLatestReleaseItems(
-                        monthItems = monthItems.await(),
-                        calendarItems = calendarItems,
-                        monthStart = monthStart,
-                        today = today
-                    )
-                }
-            ).collect { items -> if (items.isNotEmpty()) emit(items) }
-            rawMonth = monthItems.await()
         }
-        if (rawMonth.isEmpty()) return@flow
-        try {
-            val enriched = enrichItemsWithAddonData(rawMonth)
-            cachedMonthItems.value = enriched
-            // Persisti la riga (lista già con shaping 25 passati + 30 futuri
-            // e artwork addon) così la prossima sessione la dipinge
-            // istantaneamente dallo snapshot.
-            monthSnapshotStore.save(
-                monthKey,
-                buildLatestReleaseItems(enriched, emptyList(), monthStart, today)
+        if (cachedMonthItems.value.isNotEmpty()) {
+            val row = buildLatestReleaseItems(
+                monthItems = cachedMonthItems.value,
+                calendarItems = cachedItems.value,
+                monthStart = monthStart,
+                today = today
             )
-            emitAll(
-                getCalendarItems().map { calendarItems ->
-                    buildLatestReleaseItems(
-                        monthItems = enriched,
-                        calendarItems = calendarItems,
-                        monthStart = monthStart,
-                        today = today
-                    )
+            if (row.isNotEmpty()) {
+                lastEmitted = row
+                emit(row)
+            }
+        }
+
+        // 2. Verifica di avvio della riga (una sola volta per sessione):
+        //    fetch del mese, confronto con la cache, zero lavoro se identica.
+        if (!monthVerifiedThisSession) {
+            val owned = monthFetchInFlight.compareAndSet(false, true)
+            if (!owned) {
+                // Un altro flusso sta verificando: si attende il suo esito per
+                // emettere la riga aggiornata (la cache è già stata emessa).
+                if (monthFetchInFlight.get()) {
+                    val tick = monthVerifyTick.value
+                    val finished = withTimeoutOrNull(IN_FLIGHT_WAIT_MS) {
+                        monthVerifyTick.first { it != tick }
+                    } != null
+                    if (!finished) return@flow
                 }
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "Month releases enrichment failed: ${e.message}")
+            } else {
+                try {
+                    if (!monthVerifiedThisSession) {
+                        val rawMonth = try {
+                            fetchMonthItems(monthStart)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Month releases fetch failed: ${e.message}")
+                            emptyList()
+                        }
+                        if (rawMonth.isEmpty()) {
+                            Log.w(TAG, "Month calendar empty/failed monthKey=$monthKey — keeping cache items=${cachedMonthItems.value.size}")
+                            return@flow
+                        }
+
+                        // Shaping 25 passati + 30 futuri calcolato sui nuovi
+                        // dati: è esattamente ciò che la riga mostra, quindi il
+                        // confronto con lo snapshot salvato (stesso shaping) è
+                        // immediato e costa pochi confronti di stringhe.
+                        val shapedNew = buildLatestReleaseItems(rawMonth, emptyList(), monthStart, today)
+                        val previous = cachedMonthItems.value
+                        val previousEnriched = monthEnriched
+                        val unchanged = previous.isNotEmpty() && previousEnriched &&
+                            previous.map { calendarBaseKey(it) } == shapedNew.map { calendarBaseKey(it) }
+                        if (unchanged) {
+                            Log.d(TAG, "Month delta unchanged monthKey=$monthKey items=${shapedNew.size} — zero work")
+                            monthVerifiedThisSession = true
+                        } else {
+                            // Delta: riuso artwork per gli item già presenti
+                            // con la stessa firma, enrichment solo per i nuovi
+                            // o cambiati (la riga mostra max 55 item, non tutto
+                            // il mese da 1300+).
+                            val previousByKey = if (previousEnriched) previous.associateBy { calendarBaseKey(it) } else emptyMap()
+                            val reusedKeys = HashSet<String>()
+                            val merged = shapedNew.map { raw ->
+                                val key = calendarBaseKey(raw)
+                                val prev = previousByKey[key]
+                                if (prev != null) {
+                                    reusedKeys.add(key)
+                                    mergeCalendarDeltaArtwork(raw, prev)
+                                } else raw
+                            }
+                            cachedMonthItems.value = merged
+                            monthEnriched = false
+                            Log.d(
+                                TAG,
+                                "Month delta applied monthKey=$monthKey items=${merged.size} " +
+                                    "reused=${reusedKeys.size} toEnrich=${merged.size - reusedKeys.size}"
+                            )
+
+                            // Checkpoint pre-enrichment solo se non c'era già
+                            // uno snapshot completo (primo avvio/cache vuota).
+                            if (!previousEnriched) {
+                                runCatching {
+                                    monthSnapshotStore.save(monthKey, merged, enriched = false)
+                                }.onFailure {
+                                    Log.w(TAG, "Month checkpoint save failed: ${it.message}")
+                                }
+                                Log.d(TAG, "Month checkpoint saved monthKey=$monthKey items=${merged.size}")
+                            }
+
+                            val enriched = enrichItemsWithAddonData(merged, skipKeys = reusedKeys)
+                            cachedMonthItems.value = enriched
+                            monthEnriched = true
+                            monthVerifiedThisSession = true
+                            runCatching {
+                                monthSnapshotStore.save(monthKey, enriched, enriched = true)
+                            }.onFailure {
+                                Log.w(TAG, "Month snapshot save failed: ${it.message}")
+                            }
+                            Log.d(TAG, "Month snapshot saved monthKey=$monthKey enriched=true items=${enriched.size}")
+                        }
+                    }
+                } finally {
+                    monthFetchInFlight.set(false)
+                    monthVerifyTick.update { it + 1 }
+                }
+            }
+        }
+
+        // 3. La riga unisce anche i prossimi giorni dal calendario principale.
+        //    Se il calendario non è ancora stato verificato in questa sessione
+        //    (può succedere se il gate è scaduto prima), si partecipa alla sua
+        //    verifica per emettere la riga definitiva appena disponibile.
+        val rowAfterVerify = buildLatestReleaseItems(
+            monthItems = cachedMonthItems.value,
+            calendarItems = cachedItems.value,
+            monthStart = monthStart,
+            today = today
+        )
+        if (rowAfterVerify.isNotEmpty() && rowAfterVerify != lastEmitted) {
+            lastEmitted = rowAfterVerify
+            emit(rowAfterVerify)
+        }
+        if (!calendarVerifiedThisSession) {
+            getCalendarItems().collect { calendarItems ->
+                val row = buildLatestReleaseItems(
+                    monthItems = cachedMonthItems.value,
+                    calendarItems = calendarItems,
+                    monthStart = monthStart,
+                    today = today
+                )
+                if (row.isNotEmpty() && row != lastEmitted) {
+                    lastEmitted = row
+                    emit(row)
+                }
+            }
         }
     }.flowOn(Dispatchers.IO)
 
@@ -389,13 +624,17 @@ class CalendarRepositoryImpl @Inject constructor(
         return filtered
     }
 
-    private suspend fun enrichItemsWithAddonData(items: List<CalendarItem>): List<CalendarItem> {
+    private suspend fun enrichItemsWithAddonData(
+        items: List<CalendarItem>,
+        skipKeys: Set<String> = emptySet()
+    ): List<CalendarItem> {
         // Attempt every item once (not gated on "missing fields") so addon
         // metadata is the primary source, matching Library/Collections behavior.
-        // enrichedAddonIds prevents repeat network work on subsequent emissions.
-        val pending = items.filter { it.meta.id !in enrichedAddonIds }
+        // enrichedAddonIds previene lavoro ripetuto tra le emissioni; skipKeys
+        // esclude gli item il cui artwork è già stato riusato dal delta.
+        val pending = items.filter { calendarBaseKey(it) !in skipKeys && it.meta.id !in enrichedAddonIds }
         if (pending.isEmpty()) {
-            Log.d(TAG, "All items already attempted addon enrichment, skipping")
+            Log.d(TAG, "All items already enriched or reused, skipping")
             return items
         }
         Log.d(TAG, "Addon enrichment: ${pending.size}/${items.size} items (primary source)")
@@ -403,7 +642,7 @@ class CalendarRepositoryImpl @Inject constructor(
         return coroutineScope {
             items.map { item ->
                 async {
-                    if (item.meta.id in enrichedAddonIds) return@async item
+                    if (calendarBaseKey(item) in skipKeys || item.meta.id in enrichedAddonIds) return@async item
                     semaphore.withPermit {
                         try {
                             val enriched = resolveAddonMetaForItem(item)
@@ -908,3 +1147,46 @@ class CalendarRepositoryImpl @Inject constructor(
  */
 internal fun distinctCalendarItems(items: List<CalendarItem>): List<CalendarItem> =
     items.distinctBy { "${it.meta.id}:${it.releaseDate}" }
+
+/**
+ * Firma stabile di un item del calendario per il confronto delta tra il fetch
+ * fresco (Trakt) e la cache arricchita: solo i campi di proprietà Trakt
+ * (id, data di uscita, etichetta episodio), che l'enrichment non modifica.
+ * Una nuova serie cambia l'id; un nuovo episodio cambia data/etichetta.
+ */
+internal fun calendarBaseKey(item: CalendarItem): String =
+    "${item.meta.id}|${item.releaseDate ?: ""}|${item.episodeLabel ?: ""}"
+
+/**
+ * Delta del calendario: l'item nuovo (dati Trakt freschi) riusa l'artwork già
+ * arricchito dell'item con la stessa firma, così non viene richiesto di nuovo
+ * ad addon/TMDB/MDBList/TVDB. I campi posseduti da Trakt restano quelli nuovi.
+ */
+private fun mergeCalendarDeltaArtwork(item: CalendarItem, previous: CalendarItem): CalendarItem {
+    val prev = previous.meta
+    val meta = item.meta
+    return item.copy(
+        meta = meta.copy(
+            poster = prev.poster ?: meta.poster,
+            background = prev.background ?: meta.background,
+            logo = prev.logo ?: meta.logo,
+            landscapePoster = prev.landscapePoster ?: meta.landscapePoster,
+            description = meta.description ?: prev.description,
+            imdbRating = meta.imdbRating ?: prev.imdbRating,
+            genres = if (meta.genres.isNotEmpty()) meta.genres else prev.genres,
+            runtime = meta.runtime ?: prev.runtime,
+            status = meta.status ?: prev.status,
+            ageRating = meta.ageRating ?: prev.ageRating,
+            language = meta.language ?: prev.language,
+            country = meta.country ?: prev.country,
+            releaseInfo = meta.releaseInfo ?: prev.releaseInfo,
+            sourceAddonBaseUrl = prev.sourceAddonBaseUrl ?: meta.sourceAddonBaseUrl
+        ),
+        addonName = if (previous.addonName.isNotBlank() && previous.addonName != "Trakt") {
+            previous.addonName
+        } else {
+            item.addonName
+        },
+        notInCatalog = previous.notInCatalog
+    )
+}

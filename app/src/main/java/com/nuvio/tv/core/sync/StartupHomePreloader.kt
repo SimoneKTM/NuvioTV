@@ -20,6 +20,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -36,9 +38,10 @@ import javax.inject.Singleton
  *
  * Readiness is dynamic: phases are re-attempted until every one of them has
  * actually satisfied (no timeout), so the post-profile loading screen holds
- * for exactly as long as the data needs. A hard [TOTAL_DEADLINE_MS] cap
- * force-releases the gate so a slow or unreachable source can never block
- * Home for more than a minute.
+ * for exactly as long as the data needs. A hard deadline cap (10 min al primo
+ * avvio per l'enrichment completo, ~25-30s sugli avvii con cache piena)
+ * force-releases the gate so a slow or unreachable source can never block Home
+ * longer than the agreed startup verification window.
  *
  * Waits for: active profile, installed addons, layout/experience prefs,
  * catalog first-page warm-up, the on-disk image warm-up for every Home card,
@@ -65,14 +68,19 @@ class StartupHomePreloader @Inject constructor(
     companion object {
         private const val TAG = "StartupHomePreloader"
 
-        // Fluid Mode: longer phases plus a retry loop with a hard deadline, so the
-        // loading screen stays up until the catalogs are actually warm.
-        private const val PHASE_TIMEOUT_MS = 40_000L
-        private const val TOTAL_DEADLINE_MS = 120_000L
+        // Primo avvio / cache vuota (o versionCode nuovo): il gate resta sul
+        // caricamento fino a 10 minuti, il tempo dell'enrichment completo di
+        // calendario e "Ultime Uscite".
+        private const val FIRST_BOOT_DEADLINE_MS = 600_000L
+        // Avvii normali con cache piena: finestra breve durante la quale si
+        // verificano i delta di liste e poster prima di mostrare la Home.
+        private const val NORMAL_DEADLINE_MS = 30_000L
         private const val RETRY_DELAY_MS = 2_000L
-
-        // Classic (Fluid Mode off): the single pass of the build before the speed-ups.
-        private const val CLASSIC_PHASE_TIMEOUT_MS = 20_000L
+        // Concurrency del warm-up immagini nella finestra di avvio (dispositivi
+        // non-gentle, RAM >= 1.6 GB): 4 richieste in parallelo per smaltire in
+        // fretta la coda; ogni richiesta ha comunque un timeout per singola
+        // immagine, così un host lento non blocca il gate.
+        private const val GATE_IMAGE_CONCURRENCY = 4
 
         // Trailer warm-up: bounded so a slow extraction never holds the gate.
         private const val TRAILER_WARM_BUDGET_MS = 30_000L
@@ -200,17 +208,21 @@ class StartupHomePreloader @Inject constructor(
             _ready.value = false
             val startedAt = android.os.SystemClock.elapsedRealtime()
             val fluidPerformance = fluidModeState.isEnabled()
+            val firstBoot = runCatching { !startupWarmupPreferences.firstHomeReadyDone.first() }.getOrDefault(true)
+            val deadlineMs = if (firstBoot) FIRST_BOOT_DEADLINE_MS else NORMAL_DEADLINE_MS
+            val phaseTimeoutMs = deadlineMs
             var complete = false
             if (fluidPerformance) {
                 // Keep re-attempting until every phase has genuinely completed, so
-                // the black loading screen waits exactly as long as the data needs;
-                // the hard deadline guarantees Home after two minutes max.
+                // the loading screen waits exactly as long as the data needs; the
+                // deadline guarantees Home opens anyway (10 min al primo avvio,
+                // ~25-30s con la cache già piena) col warm-up che prosegue.
                 while (!complete) {
                     val elapsed = android.os.SystemClock.elapsedRealtime() - startedAt
-                    val remaining = TOTAL_DEADLINE_MS - elapsed
+                    val remaining = deadlineMs - elapsed
                     if (remaining <= 0L) break
                     complete = try {
-                        withTimeoutOrNull(remaining) { runPreloadPhases(PHASE_TIMEOUT_MS) } == true
+                        withTimeoutOrNull(remaining) { runPreloadPhases(phaseTimeoutMs) } == true
                     } catch (e: kotlinx.coroutines.CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -218,16 +230,19 @@ class StartupHomePreloader @Inject constructor(
                         false
                     }
                     if (!complete) {
-                        val left = TOTAL_DEADLINE_MS - (android.os.SystemClock.elapsedRealtime() - startedAt)
+                        val left = deadlineMs - (android.os.SystemClock.elapsedRealtime() - startedAt)
                         if (left <= RETRY_DELAY_MS) break
                         delay(RETRY_DELAY_MS)
                     }
                 }
             } else {
-                // Classic: a single pass with the classic per-phase timeout, then
-                // Home either way — the structure of the build before the speed-ups.
+                // Classic: un solo passaggio, comunque entro lo stesso deadline
+                // adattivo (10 min primo avvio, ~25-30s con cache piena).
+                val remaining = deadlineMs - (android.os.SystemClock.elapsedRealtime() - startedAt)
                 complete = try {
-                    runPreloadPhases(CLASSIC_PHASE_TIMEOUT_MS)
+                    remaining > 0L && withTimeoutOrNull(remaining) {
+                        runPreloadPhases(phaseTimeoutMs)
+                    } == true
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -265,7 +280,8 @@ class StartupHomePreloader @Inject constructor(
             Log.i(
                 TAG,
                 "Home preload ready in ${android.os.SystemClock.elapsedRealtime() - startedAt}ms " +
-                    "(fluid=$fluidPerformance complete=$complete) profile=${profileManager.activeProfileId.value}"
+                    "(fluid=$fluidPerformance firstBoot=$firstBoot deadlineMs=$deadlineMs complete=$complete) " +
+                    "profile=${profileManager.activeProfileId.value}"
             )
         }
     }
@@ -312,9 +328,29 @@ class StartupHomePreloader @Inject constructor(
             // loading screen stays up until every catalog answered its first page
             // (still capped by the phase timeout and the total deadline force-release).
             phase { catalogRepository.warmComplete.first { it } }
-            // Immagini: scarica su disco poster/sfondi/loghi delle prime pagine, così
-            // Home parte già pronta e lo scroll non scarica più nulla.
-            phase { homeImagePreloader.warmImages() }
+            // Immagini: scarica su disco poster/sfondi/loghi delle prime pagine
+            // e della riga "Ultime Uscite" in parallelo, così quando la Home
+            // appare le card hanno già i file in cache. Le "Ultime Uscite"
+            // aspettano solo il proprio warmComplete (già in corso dall'avvio).
+            phase {
+                coroutineScope {
+                    val monthImages = async {
+                        calendarRepository.warmComplete.first { it }
+                        warmMonthImages(GATE_IMAGE_CONCURRENCY)
+                    }
+                    val catalogImages = async {
+                        homeImagePreloader.warmImages(concurrency = GATE_IMAGE_CONCURRENCY)
+                    }
+                    monthImages.await()
+                    catalogImages.await()
+                }
+            }
+            // Calendario ("Ultime Uscite" + scheda Calendario): la verifica
+            // delta/enrichment gira in parallelo fin dall'avvio; il gate aspetta
+            // che sia pronta prima di mostrare la Home.
+            phase { calendarRepository.warmComplete.first { it } }
+            // Top 10 Trakt verificata durante il loader.
+            phase { traktTop10Repository.warmComplete.first { it } }
             // Trailer: best effort con budget proprio (non blocca la partenza).
             phase { withTimeoutOrNull(TRAILER_WARM_BUDGET_MS) { warmTrailers() } }
         }
@@ -342,6 +378,22 @@ class StartupHomePreloader @Inject constructor(
             delay(1_000L)
             waitedMs += 1_000L
         }
+    }
+
+    /** Precarica poster/sfondi/loghi della riga "Ultime Uscite" (max 120 URL). */
+    private suspend fun warmMonthImages(concurrency: Int) {
+        val items = runCatching { calendarRepository.cachedMonthReleaseItems() }.getOrDefault(emptyList())
+        if (items.isEmpty()) return
+        val urls = LinkedHashSet<String>()
+        items.take(40).forEach { item ->
+            item.meta.poster?.takeIf { it.isNotBlank() }?.let { urls.add(it) }
+            item.meta.background?.takeIf { it.isNotBlank() }?.let { urls.add(it) }
+            item.meta.logo?.takeIf { it.isNotBlank() }?.let { urls.add(it) }
+        }
+        if (urls.isEmpty()) return
+        runCatching {
+            homeImagePreloader.warmUrls(urls, "latest-releases", concurrency = concurrency)
+        }.onFailure { Log.w(TAG, "Month image warm-up failed: ${it.message}") }
     }
 
     /** Risolve gli URL dei trailer dei primi titoli per farli partire subito in Home. */

@@ -80,6 +80,21 @@ class CatalogSnapshotStore @Inject constructor(
         }
     }
 
+    /**
+     * Elimina lo snapshot su disco: serve quando gli addon cambiano (versione,
+     * installazione, disattivazione), perché le righe salvate non sono più
+     * affidabili e senza invalidazione verrebbero servite per ore.
+     */
+    suspend fun clear() = mutex.withLock {
+        cached = null
+        withContext(Dispatchers.IO) {
+            runCatching {
+                file.delete()
+                File(context.filesDir, TMP_NAME).delete()
+            }.onFailure { Log.w(TAG, "Snapshot clear failed: ${it.message}") }
+        }
+    }
+
     private fun loadLocked(): Map<String, CatalogSnapshotEntry> {
         cached?.let { return it }
         val loaded = runCatching {

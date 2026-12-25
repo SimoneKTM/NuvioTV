@@ -18,6 +18,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -51,8 +54,13 @@ class TraktTop10Repository @Inject constructor(
     @Volatile
     private var warmUpJob: Job? = null
 
+    private val _warmComplete = MutableStateFlow(false)
+    /** True quando il warm-up di avvio della Top 10 è terminato. */
+    val warmComplete: StateFlow<Boolean> = _warmComplete.asStateFlow()
+
     fun warmUp() {
-        if (warmUpJob?.isActive == true) return
+        if (warmUpJob != null) return
+        _warmComplete.value = false
         warmUpJob = scope.launch {
             try {
                 getTopShows()
@@ -60,6 +68,8 @@ class TraktTop10Repository @Inject constructor(
                 throw e
             } catch (e: Exception) {
                 Log.w(TAG, "warmUp failed: ${e.message}")
+            } finally {
+                _warmComplete.value = true
             }
         }
     }

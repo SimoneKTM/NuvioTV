@@ -15,6 +15,7 @@ import com.squareup.moshi.Moshi
 import com.nuvio.tv.domain.model.CatalogDescriptor
 import com.nuvio.tv.domain.model.CatalogRow
 import com.nuvio.tv.domain.model.ContentType
+import com.nuvio.tv.domain.model.MetaPreview
 import com.nuvio.tv.domain.model.skipStep
 import com.nuvio.tv.domain.model.supportsExtra
 import com.nuvio.tv.domain.repository.AddonRepository
@@ -29,6 +30,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -57,7 +60,13 @@ class CatalogRepositoryImpl @Inject constructor(
 ) : CatalogRepository {
     companion object {
         private const val TAG = "CatalogRepository"
-        private const val FIRST_PAGE_CACHE_TTL_MS = 3 * 60 * 1000L
+        // Finestra di attesa del delta all'avvio con la cache già popolata:
+        // durante il loader si verifica ogni prima pagina (fetch + firma);
+        // scaduta la finestra il gate si apre comunque con la cache attuale.
+        private const val DELTA_WAIT_MS = 25_000L
+        // Primo avvio / cache vuota: non c'è nulla da dipingere, si aspetta
+        // il fetch completo (fino a 10 minuti, come concordato).
+        private const val FIRST_BOOT_WAIT_MS = 600_000L
         private const val WARM_CONCURRENCY = 4
     }
 
@@ -107,13 +116,22 @@ class CatalogRepositoryImpl @Inject constructor(
                 .drop(1)
                 .collect {
                     catalogCache.clear()
+                    // Lo snapshot su disco va invalidato insieme alla cache di
+                    // memoria: con la TTL lunga, altrimenti, le righe del vecchio
+                    // addon resterebbero servite per ore.
+                    diskSnapshot = emptyMap()
+                    runCatching { snapshotStore.clear() }
+                        .onFailure { Log.w(TAG, "Snapshot clear on addon change failed: ${it.message}") }
                     Log.d(TAG, "Installed addons changed — catalog cache cleared")
                 }
         }
     }
 
     override fun warmUp() {
-        if (warmJob?.isActive == true) return
+        // Una sola verifica per sessione: StartupSyncService e il preloader
+        // la richiedono entrambi a pochi secondi di distanza e il secondo
+        // non deve rifare il fetch delta.
+        if (warmJob != null) return
         _warmComplete.value = false
         warmJob = warmScope.launch {
             try {
@@ -133,29 +151,30 @@ class CatalogRepositoryImpl @Inject constructor(
                     return@launch
                 }
 
-                // Disco prima di rete: se tutte le prime pagine ci sono già, la Home
-                // parte subito (stile Netflix) e il refresh gira in sottofondo.
+                // Disco prima di rete: le prime pagine note vengono servite
+                // come base del confronto. Poi la verifica delta gira PRIMA
+                // di aprire il gate: quando la Home compare, le liste sono
+                // già allineate (o il gate si apre comunque scaduta la
+                // finestra, col fetch che prosegue in sottofondo).
                 val seeded = seedFromDisk(targets)
-                if (seeded == targets.size) {
-                    Log.d(TAG, "Catalog warm-up: $seeded first pages served from disk snapshot")
-                    _warmComplete.value = true
-                    refreshTargets(targets)
-                    return@launch
-                }
+                val hadCache = seeded > 0
+                val waitMs = if (hadCache) DELTA_WAIT_MS else FIRST_BOOT_WAIT_MS
 
-                Log.d(TAG, "Catalog warm-up: ${targets.size} first-page catalogs (home=${regular.size} anime=${anime.size} extra=${extra.size}, fromDisk=$seeded)")
+                Log.d(
+                    TAG,
+                    "Catalog warm-up: ${targets.size} first-page catalogs " +
+                        "(home=${regular.size} anime=${anime.size} extra=${extra.size}, " +
+                        "fromDisk=$seeded waitMs=$waitMs)"
+                )
 
-                val semaphore = Semaphore(WARM_CONCURRENCY)
-                kotlinx.coroutines.coroutineScope {
-                    targets.forEach { (addon, catalog) ->
-                        launch {
-                            semaphore.withPermit {
-                                warmCatalogPage(addon, catalog)
-                            }
-                        }
-                    }
+                val fetchAll = async { refreshTargets(targets) }
+                val finished = withTimeoutOrNull(waitMs) { fetchAll.await() } != null
+                if (!finished) {
+                    Log.w(TAG, "Catalog warm-up: delta window (${waitMs}ms) expired — gate opens with current cache, fetch continues")
                 }
                 _warmComplete.value = true
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.w(TAG, "Catalog warm-up failed: ${e.message}")
                 _warmComplete.value = true
@@ -165,6 +184,11 @@ class CatalogRepositoryImpl @Inject constructor(
 
     override fun clearCache() {
         catalogCache.clear()
+        diskSnapshot = emptyMap()
+        warmScope.launch {
+            runCatching { snapshotStore.clear() }
+                .onFailure { Log.w(TAG, "Snapshot clear failed: ${it.message}") }
+        }
     }
 
     /** Copia sul cache in memoria tutte le prime pagine presenti nello snapshot su disco. */
@@ -184,13 +208,13 @@ class CatalogRepositoryImpl @Inject constructor(
         return seeded
     }
 
-    /** Aggiorna dalla rete le prime pagine già presenti a disco (senza bloccare la Home). */
+    /** Aggiorna dalla rete le prime pagine scadute (senza bloccare la Home). */
     private suspend fun refreshTargets(targets: List<Pair<Addon, CatalogDescriptor>>) {
         val semaphore = Semaphore(WARM_CONCURRENCY)
         kotlinx.coroutines.coroutineScope {
             targets.forEach { (addon, catalog) ->
                 launch {
-                    semaphore.withPermit { warmCatalogPage(addon, catalog, forceRefresh = true) }
+                    semaphore.withPermit { warmCatalogPage(addon, catalog) }
                 }
             }
         }
@@ -281,13 +305,63 @@ class CatalogRepositoryImpl @Inject constructor(
         return !catalog.hasExplicitShowInHome || catalog.showInHome
     }
 
+    /**
+     * Sintesi leggibile del delta di una pagina catalogo per i log: aggiunti,
+     * rimossi, item con lo stesso id ma campi diversi (primo con i campi),
+     * e se è cambiato solo l'ordine.
+     */
+    private fun catalogDeltaSummary(
+        previous: List<MetaPreview>,
+        current: List<MetaPreview>
+    ): String {
+        val prevById = previous.associateBy { it.id }
+        val curById = current.associateBy { it.id }
+        val added = curById.keys.count { it !in prevById }
+        val removed = prevById.keys.count { it !in curById }
+        val changed = current.filter { it.id in prevById && prevById[it.id] != it }
+        val sameOrder = previous.map { it.id } == current.map { it.id }
+        val first = changed.firstOrNull()?.let { item ->
+            val p = prevById.getValue(item.id)
+            val diffs = buildList {
+                if (p.name != item.name) add("name")
+                if (p.type != item.type || p.rawType != item.rawType) add("type")
+                if (p.poster != item.poster) add("poster")
+                if (p.posterShape != item.posterShape) add("posterShape")
+                if (p.background != item.background) add("background")
+                if (p.logo != item.logo) add("logo")
+                if (p.description != item.description) add("description")
+                if (p.releaseInfo != item.releaseInfo) add("releaseInfo(${p.releaseInfo}->${item.releaseInfo})")
+                if (p.imdbRating != item.imdbRating) add("imdbRating(${p.imdbRating}->${item.imdbRating})")
+                if (p.genres != item.genres) add("genres")
+                if (p.runtime != item.runtime) add("runtime")
+                if (p.status != item.status) add("status")
+                if (p.ageRating != item.ageRating) add("ageRating")
+                if (p.language != item.language) add("language")
+                if (p.released != item.released) add("released")
+                if (p.country != item.country) add("country")
+                if (p.seasonCount != item.seasonCount) add("seasonCount")
+                if (p.voteCount != item.voteCount) add("voteCount")
+                if (p.awards != item.awards) add("awards")
+                if (p.links != item.links) add("links")
+                if (p.trailers != item.trailers) add("trailers")
+                if (p.behaviorHints != item.behaviorHints) add("behaviorHints")
+                if (p.director != item.director) add("director")
+                if (p.writer != item.writer) add("writer")
+                if (p.landscapePoster != item.landscapePoster) add("landscapePoster")
+                if (p.rawPosterUrl != item.rawPosterUrl) add("rawPosterUrl")
+                if (p.sourceAddonBaseUrl != item.sourceAddonBaseUrl) add("sourceAddonBaseUrl")
+            }
+            "${item.id}[${diffs.joinToString(",").ifEmpty { "?" }}]"
+        }
+        return "added=$added removed=$removed changed=${changed.size} sameOrder=$sameOrder first=$first"
+    }
+
     private suspend fun warmCatalogPage(
         addon: Addon,
-        catalog: CatalogDescriptor,
-        forceRefresh: Boolean = false
+        catalog: CatalogDescriptor
     ) {
         val url = targetUrl(addon, catalog)
-        if (!forceRefresh && catalogCache.containsKey(url)) return
+        ensureDiskSnapshot()
         when (val result = safeApiCall(context) { api.getCatalog(url) }) {
             is NetworkResult.Success -> {
                 val row = result.data.metas
@@ -312,6 +386,15 @@ class CatalogRepositoryImpl @Inject constructor(
                             extraArgs = emptyMap()
                         )
                     }
+                val previous = catalogCache[url]?.row
+                // Confronto della lista: la data class calcola hashCode su
+                // tutti i campi → la "firma" è il suo hashCode, e equals
+                // conferma. Se identica: zero scritture, zero persistenza.
+                if (previous != null && previous.items == row.items) {
+                    Log.d(TAG, "Warm delta unchanged addonId=${addon.id} type=${catalog.apiType} catalogId=${catalog.id} items=${row.items.size}")
+                    return
+                }
+                val deltaSummary = previous?.let { catalogDeltaSummary(it.items, row.items) } ?: "initial"
                 catalogCache[url] = CacheEntry(row, System.currentTimeMillis())
                 diskSeededUrls.remove(url)
                 persistSnapshot(
@@ -326,7 +409,7 @@ class CatalogRepositoryImpl @Inject constructor(
                     supportsSkip = catalog.supportsExtra("skip"),
                     skipStep = catalog.skipStep()
                 )
-                Log.d(TAG, "Warmed catalog addonId=${addon.id} type=${catalog.apiType} catalogId=${catalog.id} items=${row.items.size}")
+                Log.d(TAG, "Warm delta applied addonId=${addon.id} type=${catalog.apiType} catalogId=${catalog.id} items=${row.items.size} (was=${previous?.items?.size ?: 0}) $deltaSummary")
             }
             is NetworkResult.Error -> {
                 Log.d(TAG, "Warm skipped addonId=${addon.id} catalogId=${catalog.id} code=${result.code}")
@@ -353,22 +436,23 @@ class CatalogRepositoryImpl @Inject constructor(
         val cacheable = skip == 0 && extraArgs.isEmpty()
 
         if (cacheable) {
+            // Cache permanente: la verifica di freschezza avviene nel
+            // warm-up all'avvio (delta + firma). Qui si serve ciò che c'è,
+            // senza scadenze né round-trip di rete, e si dipinge subito.
             catalogCache[url]?.let { entry ->
-                val age = System.currentTimeMillis() - entry.cachedAtMs
-                if (age in 0 until FIRST_PAGE_CACHE_TTL_MS) {
-                    Log.d(TAG, "Catalog cache hit addonId=$addonId type=$type catalogId=$catalogId ageMs=$age")
-                    emit(NetworkResult.Success(entry.row))
-                    return@flow
-                }
+                Log.d(TAG, "Catalog cache hit addonId=$addonId type=$type catalogId=$catalogId")
+                emit(NetworkResult.Success(entry.row))
+                return@flow
             }
-            // Disco: dipinge subito l'ultima pagina nota, poi la rete la aggiorna.
             ensureDiskSnapshot()
             diskSnapshot[url]?.let { entry ->
                 decodeSnapshot(entry)?.let { snapshot ->
                     catalogCache[url] = snapshot
                     diskSeededUrls.add(url)
-                    Log.d(TAG, "Catalog disk snapshot hit addonId=$addonId catalogId=$catalogId ageMs=${System.currentTimeMillis() - entry.savedAtMs}")
+                    val ageMs = System.currentTimeMillis() - entry.savedAtMs
+                    Log.d(TAG, "Catalog disk snapshot hit addonId=$addonId catalogId=$catalogId ageMs=$ageMs")
                     emit(NetworkResult.Success(snapshot.row))
+                    return@flow
                 }
             }
         }
