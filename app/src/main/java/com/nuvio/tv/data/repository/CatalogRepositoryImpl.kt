@@ -65,8 +65,8 @@ class CatalogRepositoryImpl @Inject constructor(
         // scaduta la finestra il gate si apre comunque con la cache attuale.
         private const val DELTA_WAIT_MS = 25_000L
         // Primo avvio / cache vuota: non c'è nulla da dipingere, si aspetta
-        // il fetch completo (fino a 10 minuti, come concordato).
-        private const val FIRST_BOOT_WAIT_MS = 600_000L
+        // il fetch completo (fino a 30 minuti, allineato al gate di avvio).
+        private const val FIRST_BOOT_WAIT_MS = 1_800_000L
         private const val WARM_CONCURRENCY = 4
     }
 

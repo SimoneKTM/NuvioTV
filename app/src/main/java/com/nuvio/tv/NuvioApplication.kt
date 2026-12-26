@@ -68,6 +68,11 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
         private const val STARTUP_DEFERRED_INIT_DELAY_MS = 1_500L
         private const val STARTUP_CHANNEL_SYNC_DELAY_MS = 3_000L
         private const val STARTUP_HOME_PRELOAD_DELAY_MS = 4_500L
+        // Cache disco immagini: spazio illimitato (nessuna evizione). Il
+        // riempimento del primo avvio salva TUTTO (poster, backdrop, loghi,
+        // hero) e gli avvii successivi saltano gli URL già presenti, scaricando
+        // solo le novità.
+        private const val UNLIMITED_IMAGE_DISK_CACHE_BYTES = Long.MAX_VALUE
 
         // Battito cardiaco GC (vedi scheduleHeapHeartbeat): soglia heap,
         // intervallo minimo tra GC e cadenza del controllo.
@@ -402,9 +407,14 @@ class NuvioApplication : Application(), SingletonImageLoader.Factory {
                     .build()
             }
             .diskCache {
+                val usableBytes = runCatching { cacheDir.usableSpace }.getOrDefault(0L)
+                Log.i(
+                    TAG,
+                    "Image disk cache unlimited (no eviction) usable=${usableBytes / (1024 * 1024)}MB"
+                )
                 DiskCache.Builder()
                     .directory(cacheDir.resolve("image_cache").toOkioPath())
-                    .maxSizeBytes(200L * 1024 * 1024)
+                    .maxSizeBytes(UNLIMITED_IMAGE_DISK_CACHE_BYTES)
                     .build()
             }
             .crossfade(false)

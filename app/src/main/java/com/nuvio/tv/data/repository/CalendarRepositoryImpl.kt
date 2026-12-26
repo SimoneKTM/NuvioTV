@@ -187,6 +187,8 @@ class CalendarRepositoryImpl @Inject constructor(
         }
     }
 
+    override fun cachedCalendarItems(): List<CalendarItem> = cachedItems.value
+
     override fun cachedMonthReleaseItems(): List<CalendarItem> {
         val today = LocalDate.now()
         return buildLatestReleaseItems(

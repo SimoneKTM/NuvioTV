@@ -248,13 +248,13 @@ private const val MIN_POST_PROFILE_LOADING_FLUID_MS = 300L
 private const val MIN_POST_PROFILE_LOADING_MS = 600L
 
 // Avvio: la verifica delta di liste e poster parte all'apertura del processo.
-// L'attesa normale concordata (~30 s) è divisa in due schermate di caricamento:
-// 15 s sulla splash iniziale (prima della scelta profilo) + 15 s sulla
+// L'attesa normale concordata (25 s) è divisa in due schermate di caricamento:
+// 15 s sulla splash iniziale (prima della scelta profilo) + 10 s sulla
 // schermata di caricamento dopo la scelta del profilo. Vale anche per il
-// primo avvio, dove poi il caricamento post-profilo prosegue fino a 10 minuti
-// per completare l'enrichment.
+// primo avvio, dove poi il caricamento post-profilo prosegue fino a 30 minuti
+// per completare il riempimento della cache.
 private const val STARTUP_SPLASH_HOLD_MS = 15_000L
-private const val NORMAL_POST_PROFILE_LOADING_MS = 15_000L
+private const val NORMAL_POST_PROFILE_LOADING_MS = 10_000L
 private const val MIN_STARTUP_SPLASH_FIRST_RUN_MS = STARTUP_SPLASH_HOLD_MS
 
 /**
@@ -567,7 +567,7 @@ class MainActivity : ComponentActivity() {
                     // Primo avvio/cache vuota e avvio normale: 15 s di splash
                     // iniziale (dove gira la verifica delta + poster). Dopo la
                     // scelta profilo il caricamento prosegue fino a
-                    // homePreloadReady (10 minuti al primo avvio, 15 s minimi
+                    // homePreloadReady (30 minuti al primo avvio, 10 s minimi
                     // in più nell'avvio normale).
                     false -> {
                         delay(MIN_STARTUP_SPLASH_FIRST_RUN_MS)
@@ -586,10 +586,10 @@ class MainActivity : ComponentActivity() {
                     val firstSelection = !initialProfileSelectionDone
                     val holdMs = when {
                         // Prima scelta profilo dell'avvio normale: seconda metà
-                        // dell'attesa (altri 15 s) sulla schermata di caricamento.
+                        // dell'attesa (altri 10 s) sulla schermata di caricamento.
                         firstSelection && firstHomeReadyDone != false -> NORMAL_POST_PROFILE_LOADING_MS
                         // Primo avvio/cache vuota: qui comanda homePreloadReady
-                        // (fino a 10 minuti per l'enrichment).
+                        // (fino a 30 minuti per il riempimento completo).
                         firstSelection -> 0L
                         // Cambi profilo successivi: attesa breve come prima.
                         fluidModeState.isEnabled() -> MIN_POST_PROFILE_LOADING_FLUID_MS

@@ -38,14 +38,14 @@ import javax.inject.Singleton
  *
  * Readiness is dynamic: phases are re-attempted until every one of them has
  * actually satisfied (no timeout), so the post-profile loading screen holds
- * for exactly as long as the data needs. A hard deadline cap (10 min al primo
- * avvio per l'enrichment completo, ~25-30s sugli avvii con cache piena)
- * force-releases the gate so a slow or unreachable source can never block Home
- * longer than the agreed startup verification window.
+ * for exactly as long as the data needs. A hard deadline cap (30 min al primo
+ * avvio per enrichment + warm completo delle immagini, ~30-60s sugli avvii
+ * con cache piena) force-releases the gate so a slow or unreachable source can
+ * never block Home longer than the agreed startup verification window.
  *
  * Waits for: active profile, installed addons, layout/experience prefs,
- * catalog first-page warm-up, the on-disk image warm-up for every Home card,
- * calendar warm-up, and a CW disk-cache touch.
+ * catalog first-page warm-up, the on-disk image warm-up for every Home card
+ * (all posters + hero visuals), calendar warm-up, and a CW disk-cache touch.
  */
 @Singleton
 class StartupHomePreloader @Inject constructor(
@@ -69,12 +69,15 @@ class StartupHomePreloader @Inject constructor(
         private const val TAG = "StartupHomePreloader"
 
         // Primo avvio / cache vuota (o versionCode nuovo): il gate resta sul
-        // caricamento fino a 10 minuti, il tempo dell'enrichment completo di
-        // calendario e "Ultime Uscite".
-        private const val FIRST_BOOT_DEADLINE_MS = 600_000L
-        // Avvii normali con cache piena: finestra breve durante la quale si
-        // verificano i delta di liste e poster prima di mostrare la Home.
-        private const val NORMAL_DEADLINE_MS = 30_000L
+        // caricamento fino a 30 minuti, il tempo di riempire la cache completa
+        // (enrichment di calendario e "Ultime Uscite" + tutti i poster/hero su
+        // disco, con spazio illimitato e nessuna evizione). Il gate apre prima
+        // solo se il warm completo è davvero finito.
+        private const val FIRST_BOOT_DEADLINE_MS = 1_800_000L
+        // Avvii normali con cache piena: finestra durante la quale si
+        // verificano i delta di liste e si scaricano solo i poster nuovi prima
+        // di mostrare la Home (la cache disco permanente salta il resto).
+        private const val NORMAL_DEADLINE_MS = 60_000L
         private const val RETRY_DELAY_MS = 2_000L
         // Concurrency del warm-up immagini nella finestra di avvio (dispositivi
         // non-gentle, RAM >= 1.6 GB): 4 richieste in parallelo per smaltire in
@@ -130,8 +133,23 @@ class StartupHomePreloader @Inject constructor(
         }
     }.asCoroutineDispatcher()
     private val warmUpScope = CoroutineScope(SupervisorJob() + warmUpDispatcher)
+    // Il warm immagini prosegue anche se il gate apre prima del deadline: sugli
+    // avvii con cache piena i 60s di verifica possono non bastare per molti
+    // poster nuovi, che vengono comunque salvati su disco in background.
+    private val imageWarmScope = CoroutineScope(SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
+    @Volatile
+    private var imageWarmJob: kotlinx.coroutines.Deferred<Boolean>? = null
     private var preloadJob: Job? = null
     private var profileWatchJob: Job? = null
+
+    @Synchronized
+    private fun ensureImageWarm(concurrency: Int): kotlinx.coroutines.Deferred<Boolean> {
+        val current = imageWarmJob
+        if (current != null && current.isActive) return current
+        return imageWarmScope.async {
+            homeImagePreloader.warmAll(concurrency = concurrency)
+        }.also { imageWarmJob = it }
+    }
 
     private val _ready = MutableStateFlow(false)
     val ready: StateFlow<Boolean> = _ready.asStateFlow()
@@ -215,8 +233,8 @@ class StartupHomePreloader @Inject constructor(
             if (fluidPerformance) {
                 // Keep re-attempting until every phase has genuinely completed, so
                 // the loading screen waits exactly as long as the data needs; the
-                // deadline guarantees Home opens anyway (10 min al primo avvio,
-                // ~25-30s con la cache già piena) col warm-up che prosegue.
+                // deadline guarantees Home opens anyway (30 min al primo avvio per
+                // riempimento completo, fino a 60s con la cache già piena) col warm-up che prosegue.
                 while (!complete) {
                     val elapsed = android.os.SystemClock.elapsedRealtime() - startedAt
                     val remaining = deadlineMs - elapsed
@@ -237,7 +255,7 @@ class StartupHomePreloader @Inject constructor(
                 }
             } else {
                 // Classic: un solo passaggio, comunque entro lo stesso deadline
-                // adattivo (10 min primo avvio, ~25-30s con cache piena).
+                // adattivo (30 min primo avvio, fino a 60s con cache piena).
                 val remaining = deadlineMs - (android.os.SystemClock.elapsedRealtime() - startedAt)
                 complete = try {
                     remaining > 0L && withTimeoutOrNull(remaining) {
@@ -328,22 +346,17 @@ class StartupHomePreloader @Inject constructor(
             // loading screen stays up until every catalog answered its first page
             // (still capped by the phase timeout and the total deadline force-release).
             phase { catalogRepository.warmComplete.first { it } }
-            // Immagini: scarica su disco poster/sfondi/loghi delle prime pagine
-            // e della riga "Ultime Uscite" in parallelo, così quando la Home
-            // appare le card hanno già i file in cache. Le "Ultime Uscite"
-            // aspettano solo il proprio warmComplete (già in corso dall'avvio).
+            // Dati prima, immagini poi: cataloghi, calendario ("Ultime Uscite"
+            // + scheda Calendario) e Top 10 Trakt vengono verificati dal delta
+            // in parallelo fin dall'avvio; appena pronti parte il warm completo
+            // delle immagini (poster di ogni item + visual hero). Le URL già
+            // in cache disco vengono saltate, quindi questa fase scarica solo
+            // ciò che manca.
             phase {
-                coroutineScope {
-                    val monthImages = async {
-                        calendarRepository.warmComplete.first { it }
-                        warmMonthImages(GATE_IMAGE_CONCURRENCY)
-                    }
-                    val catalogImages = async {
-                        homeImagePreloader.warmImages(concurrency = GATE_IMAGE_CONCURRENCY)
-                    }
-                    monthImages.await()
-                    catalogImages.await()
-                }
+                catalogRepository.warmComplete.first { it }
+                calendarRepository.warmComplete.first { it }
+                traktTop10Repository.warmComplete.first { it }
+                ensureImageWarm(GATE_IMAGE_CONCURRENCY).await()
             }
             // Calendario ("Ultime Uscite" + scheda Calendario): la verifica
             // delta/enrichment gira in parallelo fin dall'avvio; il gate aspetta
@@ -378,22 +391,6 @@ class StartupHomePreloader @Inject constructor(
             delay(1_000L)
             waitedMs += 1_000L
         }
-    }
-
-    /** Precarica poster/sfondi/loghi della riga "Ultime Uscite" (max 120 URL). */
-    private suspend fun warmMonthImages(concurrency: Int) {
-        val items = runCatching { calendarRepository.cachedMonthReleaseItems() }.getOrDefault(emptyList())
-        if (items.isEmpty()) return
-        val urls = LinkedHashSet<String>()
-        items.take(40).forEach { item ->
-            item.meta.poster?.takeIf { it.isNotBlank() }?.let { urls.add(it) }
-            item.meta.background?.takeIf { it.isNotBlank() }?.let { urls.add(it) }
-            item.meta.logo?.takeIf { it.isNotBlank() }?.let { urls.add(it) }
-        }
-        if (urls.isEmpty()) return
-        runCatching {
-            homeImagePreloader.warmUrls(urls, "latest-releases", concurrency = concurrency)
-        }.onFailure { Log.w(TAG, "Month image warm-up failed: ${it.message}") }
     }
 
     /** Risolve gli URL dei trailer dei primi titoli per farli partire subito in Home. */

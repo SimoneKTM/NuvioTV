@@ -15,8 +15,11 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
 
 /**
  * Application-scoped singleton that holds a single ExoPlayer instance dedicated to
@@ -74,6 +77,36 @@ class TrailerPlayerPool @Inject constructor(
     @Volatile
     private var appliedQualityHeight: Int = -1
 
+    // Le impostazioni vivono in DataStore: leggerle con runBlocking dentro
+    // acquire()/createPlayer() (chiamati durante la composizione) bloccava il
+    // thread principale per più di 5s → ANR "Input dispatching timed out" al
+    // primo tasto premuto. I due Flow vengono invece collezionati una sola
+    // volta su IO e l'ultimo valore resta in campi @Volatile.
+    @Volatile
+    private var requestedQualityHeight: Int = 720
+
+    @Volatile
+    private var forceNativeAllocation: Boolean = false
+
+    private val settingsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    init {
+        settingsScope.launch {
+            runCatching {
+                trailerSettingsDataStore.settings.collect { settings ->
+                    requestedQualityHeight = settings.maxVideoHeight
+                }
+            }
+        }
+        settingsScope.launch {
+            runCatching {
+                playerSettingsDataStore.nuvioPerformanceModeEnabled.collect { enabled ->
+                    forceNativeAllocation = enabled
+                }
+            }
+        }
+    }
+
     /**
      * Returns the shared trailer ExoPlayer, creating it lazily if needed.
      * Returns null only if [release] was called (process shutdown) or while a
@@ -91,7 +124,7 @@ class TrailerPlayerPool @Inject constructor(
         }
         // The quality setting lives in Impostazioni: honour a change without
         // restarting the app by rebuilding the track selector on next use.
-        val requested = requestedQualityHeight()
+        val requested = requestedQualityHeight
         val existing = _player
         if (existing != null && appliedQualityHeight != requested) {
             Log.i(TAG, "Trailer quality changed (${appliedQualityHeight}p -> ${requested}p): rebuilding player")
@@ -101,12 +134,6 @@ class TrailerPlayerPool @Inject constructor(
             _player = null
         }
         return _player ?: createPlayer(requested).also { _player = it }
-    }
-
-    /** Current ceiling from Impostazioni (720 default, 1080 opt-in). */
-    private fun requestedQualityHeight(): Int = runBlocking {
-        runCatching { trailerSettingsDataStore.settings.first().maxVideoHeight }
-            .getOrDefault(720)
     }
 
     /**
@@ -185,9 +212,7 @@ class TrailerPlayerPool @Inject constructor(
     private fun createPlayer(requestedHeight: Int): ExoPlayer {
         val maxHeight = qualityCeiling(requestedHeight)
         appliedQualityHeight = requestedHeight
-        val forceNative = runBlocking {
-            playerSettingsDataStore.nuvioPerformanceModeEnabled.first()
-        }
+        val forceNative = forceNativeAllocation
         Log.i(
             TAG,
             "Creating shared trailer ExoPlayer: quality=${maxHeight}p " +

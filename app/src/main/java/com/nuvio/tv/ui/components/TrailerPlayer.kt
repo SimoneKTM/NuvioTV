@@ -12,6 +12,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -85,8 +86,15 @@ fun TrailerPlayer(
     // Use the shared pool instance instead of creating a new ExoPlayer per focus.
     // The pool keeps one ExoPlayer alive across poster focus changes, eliminating
     // the expensive create/teardown cycle that was the app-launch bottleneck.
-    val trailerPlayer = remember(trailerUrl, resolvedPool) {
-        if (trailerUrl != null) {
+    // L'acquisizione avviene fuori dalla composizione: remember { acquire() }
+    // eseguiva ExoPlayer.Builder e le letture DataStore nel frame di
+    // composizione, bloccando il thread principale (ANR al primo tasto in Home).
+    val trailerPlayer by produceState<ExoPlayer?>(
+        initialValue = null,
+        trailerUrl,
+        resolvedPool
+    ) {
+        value = if (trailerUrl != null) {
             resolvedPool?.acquire()
         } else {
             null

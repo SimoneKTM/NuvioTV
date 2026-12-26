@@ -22,4 +22,11 @@ interface CalendarRepository {
      * giorni) per il precaricamento delle immagini durante l'avvio.
      */
     fun cachedMonthReleaseItems(): List<CalendarItem>
+
+    /**
+     * Item correnti del calendario principale (33 giorni, già filtrati e
+     * arricchiti) per il precaricamento di poster e visual hero durante
+     * l'avvio.
+     */
+    fun cachedCalendarItems(): List<CalendarItem>
 }
